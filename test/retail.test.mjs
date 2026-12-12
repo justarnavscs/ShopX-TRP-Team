@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {readFile} from 'node:fs/promises';
+import {blank,saveProduct,today,dateOffset,createBill,outstanding,receivePayment,balances,validateBackup,bankRows,verify,voidBill,roundRatio} from '../dist/core.mjs';
+import {migrate,erpAction,validateErp,report,aging,amountDue} from '../dist/erp.mjs';
+const owner={owner:true,permissions:[]};
+function shop() {
+  const s=migrate(blank());
+  const p=saveProduct(s,{name:'Tea',sku:'TEA',barcode:'900000',price:'100',tax:'5',stock:'0',reorder:'3'});
+  erpAction(s,owner,'party',{type:'Supplier',name:'Supplier'});
+  return {s,p,supplier:s.parties[0].id};
+}
+const run=(s,type,payload)=>erpAction(s,owner,type,payload);
+test('purchase order, receiving, supplier settlement and partial return stay balanced',()=>{
+  const {s,p,supplier}=shop();
+  const draft={partyId:supplier,items:[{id:p.id,qty:'6',cost:'50',rate:'5'}],method:'On account'};
+  const orderId=run(s,'purchase-order',draft);
+  assert.equal(p.stock,0);
+  const purchaseId=run(s,'purchase',{orderId,method:'On account'});
+  assert.throws(()=>run(s,'purchase',{orderId,method:'On account'}),/processed/);
+  assert.equal(p.stock,6);
+  assert.equal(p.value,30000);
+  const purchase=s.purchases[0];
+  assert.equal(amountDue(purchase),31500);
+  run(s,'supplier-payment',{id:purchaseId,method:'UPI',amount:'100'});
+  run(s,'purchase-return',{id:purchaseId,items:[{id:p.id,qty:'2'}],reason:'Damaged'});
+  assert.equal(amountDue(purchase),11000);
+  assert.equal(p.stock,4);
+  assert.equal(aging(s)[0].amount,11000);
+  assert.equal(balances(s)['Accounts payable'].credit-balances(s)['Accounts payable'].debit,11000);
+  const r=report(s);
+  assert.equal(r.assets.reduce((n,a)=>n+a[1],0),[...r.liabilities,...r.equity].reduce((n,a)=>n+a[1],0));
+  validateErp(validateBackup(s));
+});
+test('sale return credits receivables first, refunds overage, and retains receipt history',()=>{
+  const {s,p,supplier}=shop();
+  run(s,'purchase',{partyId:supplier,method:'Cash',items:[{id:p.id,qty:'6',cost:'50',rate:'5'}]});
+  const bill=createBill(s,[{id:p.id,quantity:3}],{method:'On account',customer:'Local buyer'});
+  receivePayment(s,bill.id,{amount:'200',method:'Cash'});
+  assert.equal(outstanding(bill),11500);
+  run(s,'sale-return',{id:bill.id,items:[{id:p.id,qty:'2'}],method:'Cash',reason:'Customer returned items'});
+  assert.equal(s.creditNotes[0].refund,9500);
+  assert.equal(outstanding(bill),0);
+  assert.equal(p.stock,5);
+  assert.equal(verify(s,bill.code,bill.phrase)?.id,bill.id);
+  assert.throws(()=>voidBill(s,bill.id,{reason:'Duplicate'}),/return/);
+  assert.throws(()=>run(s,'sale-return',{id:bill.id,items:[{id:p.id,qty:'2'}],method:'Cash',reason:'Overreturn'}),/remaining/);
+  validateErp(validateBackup(s));
+});
+test('voucher restrictions and closed periods protect control accounts',()=>{
+  const {s}=shop();
+  const lines=[{side:'debit',account:'Cash',amount:'400'},{side:'credit',account:'Capital',amount:'400'}];
+  const old=dateOffset(today(),-1);
+  run(s,'lock',{date:old});
+  assert.throws(()=>run(s,'voucher',{date:old,type:'Receipt',note:'Capital',lines}),/open period/);
+  assert.throws(()=>run(s,'voucher',{type:'Receipt',note:'Invalid',lines:[lines[0],{...lines[1],amount:'300'}]}),/does not balance/);
+  assert.throws(()=>run(s,'voucher',{type:'Receipt',note:'Invalid control',lines:[lines[0],{...lines[1],account:'Accounts payable'}]}),/unavailable/);
+  run(s,'voucher',{type:'Receipt',note:'Capital contribution',lines});
+  assert.equal(s.vouchers.length,1);
+  assert.equal(report(s).asOf.Cash,40000);
+  const csv='date,description,amount,reference\n'+today()+',Example,400,TX1';
+  assert.equal(bankRows(s,csv),1);
+  assert.equal(bankRows(s,csv),0);
+  validateErp(validateBackup(s));
+});
+test('compiled Rust engine exports rounding, ledgers and allocation',async()=>{
+  const {instance:{exports:engine}}=await WebAssembly.instantiate(await readFile(new URL('../dist/shopx-money.wasm',import.meta.url)));
+  assert.equal(engine.shopx_round_ratio(110n,500n,10000n),BigInt(roundRatio(110,500,10000)));
+  assert.equal(engine.shopx_posting_delta(500n,25n,800n),-275n);
+  assert.equal(engine.shopx_return_share(101n,1n,1n,3n),33n);
+});

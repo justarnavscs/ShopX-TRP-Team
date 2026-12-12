@@ -1,0 +1,14 @@
+rust-core/target/
+.DS_Store
+
+.shopx-team/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.key
+*.p12
+.env
+
+node_modules/
+playwright-report/
+test-results/
