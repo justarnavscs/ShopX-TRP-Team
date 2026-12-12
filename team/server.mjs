@@ -13,7 +13,9 @@ import {migrate} from '../dist/erp.mjs';
 import {valid,apply} from '../dist/operations.mjs';
 import {AppError,candidates,commandReply,publicCheck} from '../dist/domain.mjs';
 import {createSalesTransfer,exportSales,saleReferences} from './sales-transfer.mjs';
+import {financeProjection} from './accountant.mjs';
 import {setupUpi} from './upi.mjs';
+import {createPhysicalCount} from './physical-count.mjs';
 import {setupCatalogueImport} from './catalogue-import.mjs';
 
 const assets=fileURLToPath(new URL('../dist/',import.meta.url));
@@ -54,11 +56,18 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
   const get=(sql,...p)=>db.prepare(sql).get(...p);
   const all=(sql,...p)=>db.prepare(sql).all(...p);
   const run=(sql,...p)=>db.prepare(sql).run(...p);
-  for(const r of TEAM_TEMPLATES)run('INSERT OR IGNORE INTO team_roles VALUES (?,?,?,1)',r.id,r.name,JSON.stringify(r.permissions));
+  for(const r of TEAM_TEMPLATES) {
+    if(get('SELECT 1 FROM team_roles WHERE id=?',r.id))continue;
+    // Preserve pre-existing custom roles, including an older role named Accountant.
+    let name=r.name,n=1;
+    while(get('SELECT 1 FROM team_roles WHERE name=?',name))name=r.name+' (template '+(n++)+')';
+    run('INSERT INTO team_roles VALUES (?,?,?,1)',r.id,name,JSON.stringify(r.permissions));
+  }
   const roles=()=>all('SELECT * FROM team_roles ORDER BY template DESC,name COLLATE NOCASE').map(r=>({...r,permissions:JSON.parse(r.permissions)}));
   const roleRow=role=>get('SELECT * FROM team_roles WHERE id=?',typeof role==='string'?role:'');
   const assignRole=(id,role)=>run('INSERT INTO staff_roles VALUES (?,?) ON CONFLICT(user) DO UPDATE SET role=excluded.role',id,role);
   const selectedRole=(id)=>get('SELECT role FROM staff_roles WHERE user=?',id)?.role||'counter';
+  const physicalCount=createPhysicalCount();
   const salesTransfer=createSalesTransfer();
   const upi=setupUpi(db,{get,run});
   const inTx=fn=>{db.exec('BEGIN IMMEDIATE');try{const out=fn();db.exec('COMMIT');return out;}catch(e){db.exec('ROLLBACK');throw e;}};
@@ -139,6 +148,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
   }
   function dataFor(s,user,a) {
     if(a.owner)return s;
+    if(a.flags.includes('financeRead')) return {...empty(s.store.name),rev:s.rev,roles:[],...financeProjection(s,a)};
     const ids=new Set(a.flags.includes('sell')?all('SELECT id FROM receipts WHERE user=?',user.id).map(x=>x.id):[]);
     return {...empty(s.store.name), rev:s.rev, store:s.store, roles:[],
       products:a.flags.some(x=>['sell','catalogue','products','stock'].includes(x))?s.products.filter(p=>!p.archived||a.flags.includes('products')).map(
@@ -285,6 +295,8 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       if(p==='/api/team/role'){
         mustOwner(user);
         const name=text(v.name,60),permissions=cleanTeamPermissions(v.permissions),existing=roleRow(v.id);
+        if(Array.isArray(v.permissions)&&v.permissions.includes('financeRead')&&!permissions.length)
+          bad(400,'Read-only books cannot include point of sale, product editing or stock movements.');
         if(!name||!permissions.length)bad(400,'Enter a role name and select at least one permission.');
         if(v.id&&(!existing||existing.template))bad(403,'Create a custom role instead of changing a template.');
         if(get('SELECT 1 FROM team_roles WHERE name=? AND id<>?',name,v.id||''))bad(409,'A role already uses that name.');
@@ -355,6 +367,10 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
         if(v.query==='whatsapp')return json(res,200,{result:commandReply(s,access,v.command)});
         bad(404,'Unknown workspace query.');
       }
+      if(p==='/api/team/physical-count/preview'){
+        mustOwner(user);
+        return json(res,200,physicalCount.preview(read(),user,v));
+      }
       if(p==='/api/team/catalogue/preview')return json(res,200,catalogue.preview(user,v));
       if(p==='/api/team/catalogue/import')return json(res,200,catalogue.commit(user,v));
       if(p==='/api/commands'){
@@ -368,7 +384,9 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
           if(known){if(known.fingerprint!==fingerprint) bad(409,'This action reference has already been used.');return {...snapshot(s,user),result:JSON.parse(known.result)};}
           const charge=v.type==='sale'?upi.validateSale(s,user,v.payload):null;
           if(!charge&&s.rev!==v.rev) bad(409,'The company changed on another device. Refresh, then review before retrying.');
-          const {next,result=null}=apply(s,v.type,v.payload,accessOf(user),user);
+          const {next,result=null}=v.type==='physical-count'
+            ?physicalCount.commit(s,user,v.payload)
+            :apply(s,v.type,v.payload,accessOf(user),user);
           upi.recordSale(next,result,charge);
           next.rev=s.rev+1;valid(next);save(next);
           if(v.type==='sale')run('INSERT INTO receipts VALUES (?,?)',result,user.id);

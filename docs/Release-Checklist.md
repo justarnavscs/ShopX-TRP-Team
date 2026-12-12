@@ -12,6 +12,7 @@
 
 - **Private access:** Verify trusted HTTPS from the host and at least one Android device over the office Wi-Fi. Ensure the app cannot be reached from an untrusted network. Do not port-forward it.
 - **Owner and staff:** Start a test company. Use separate browser profiles. Check the owner, cashier, inventory viewer and any custom roles. Try a role change or revocation while a staff tab is open. Confirm there is no signup or company-creation option for staff.
+- **Read-only review:** invite an Accountant, compare trial balance, posted results and inventory ledger with the owner, and inspect a posting. Confirm no posting, export, staff or backup controls. Change the role to Inventory viewer, refresh and check that financial data is gone.
 - **Two registers:** Have two people add the last unit at the same time. Exactly one sale should complete. On the other, the error should be clear and stock should not go negative.
 - **Inventory:** Receive and remove stock, cross the reorder threshold and confirm the alert. Review whether your team did or did not see stock value according to its role. As owner, open **Inventory → Review valuation** and verify the stock register matches the posted Inventory account.
 - **Cash:** Set a test threshold using a known opening float, cross it with a cash sale, and compare the result with the actual drawer count. Verify non-cash sales do not add to drawer cash.

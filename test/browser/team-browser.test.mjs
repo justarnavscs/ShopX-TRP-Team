@@ -189,3 +189,68 @@ test('owner can export a company backup and recover it into a separate empty ser
   assert.equal(restored.journal.length,1);
   assert.equal((await destination.c.request.get(destination.origin+'/api/team/staff')).status(),200);
 });
+
+test('owner can invite an Accountant; a phone can inspect trial balance, stock and ledger without edits',{timeout:45000},async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'shopx-read-books-'));
+  const picker=createServer().listen(0,'127.0.0.1');
+  await once(picker,'listening');const port=picker.address().port;await new Promise(r=>picker.close(r));
+  const origin='http://127.0.0.1:'+port;
+  const app=createTeam({origin,directory:dir});
+  app.server.listen(port,'127.0.0.1');await once(app.server,'listening');
+  let browser;
+  t.after(async()=>{await browser?.close();await new Promise(r=>app.server.close(r));await rm(dir,{recursive:true,force:true});});
+  browser=await chromium.launch({headless:true,...(process.env.SHOPX_TEST_CHROMIUM?{executablePath:process.env.SHOPX_TEST_CHROMIUM}:{})});
+  const owner=await browser.newPage(), phone=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+  const errors=[];
+  for(const p of [owner,phone]){p.setDefaultTimeout(5500);p.on('pageerror',e=>errors.push(e.message));}
+  const post=async(path,data)=>{
+    const result=await owner.request.post(origin+path,{headers:{Origin:origin},data});
+    assert.equal(result.status(),200,await result.text());
+  };
+  await post('/api/auth/setup',{code:app.setupCode,email:'owner@example.test',company:'Finance fixture',password});
+  await post('/api/commands',{type:'product',key:'a'.repeat(24),rev:0,payload:{
+    name:'Test tea',sku:'TEA',price:'100',tax:'0',reorder:'2',stock:'4',cost:'35.25'
+  }});
+  await post('/api/commands',{type:'save-ledger',key:'b'.repeat(24),rev:1,payload:{name:'Consulting',group:'Other income sources'}});
+  await owner.goto(origin+'/#settings');
+  await owner.getByRole('button',{name:'Manage staff'}).click();
+  const dialog=owner.getByRole('dialog');
+  await dialog.getByRole('button',{name:'Add custom role'}).click();
+  await dialog.getByLabel('Role name').fill('Finance viewer');
+  await dialog.getByLabel(/Read-only books:/).check();
+  for(const k of ['sell','stock','products']){
+    const check=dialog.locator('input[value="'+k+'"]');
+    assert.equal(await check.isChecked(),false);
+    assert.equal(await check.isDisabled(),true);
+  }
+  await dialog.getByRole('button',{name:'Save role'}).click();
+  await dialog.getByText('Finance viewer',{exact:true}).last().waitFor();
+  await dialog.getByLabel('Staff email',{exact:true}).fill('review@example.test');
+  await dialog.locator('select[name=role]').selectOption({label:'Accountant'});
+  await dialog.getByRole('button',{name:'Create invite'}).click();
+  const link=await dialog.getByLabel('Invitation link').inputValue();
+  await phone.goto(link);
+  await phone.getByLabel('Email',{exact:true}).fill('review@example.test');
+  await phone.getByLabel('Password',{exact:true}).fill(password);
+  await phone.getByRole('button',{name:'Join your ShopX team'}).click();
+  await phone.getByRole('heading',{name:'Trial balance'}).waitFor();
+  assert.match(await phone.locator('#content').innerText(),/₹141\.00/);
+  assert.equal(await phone.locator('a[href="#settings"],a[href="#pos"]:not([hidden]),a[href="#accounting"],[data-action="csv-financial"]').count(),0);
+  assert.ok(await phone.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  await phone.goto(origin+'/#inventory-books');
+  await phone.getByRole('heading',{name:'Stock reconciliation'}).waitFor();
+  assert.equal(await phone.locator('#content a[href="#inventory"]').count(),0);
+  await phone.getByRole('button',{name:'J-000001'}).click();
+  await phone.getByRole('heading',{name:'Posting · J-000001'}).waitFor();
+  await phone.getByRole('button',{name:'Close dialog'}).click();
+  await phone.getByRole('button',{name:'Open Inventory ledger'}).click();
+  await phone.getByRole('heading',{name:'Ledger explorer'}).waitFor();
+  assert.match(await phone.locator('.ledger-summary').innerText(),/₹141\.00 Dr/);
+  assert.equal(await phone.locator('[data-action="csv-ledger"]').count(),0);
+  await phone.goto(origin+'/#chart');
+  await phone.getByRole('button',{name:'Consulting',exact:true}).waitFor();
+  assert.equal(await phone.locator('[data-action="new-group"],[data-action="edit-ledger"],[data-action="toggle-ledger"],[data-action="new-centre"],[data-action="new-ledger"]').count(),0);
+  await phone.goto(origin+'/#settings');
+  await phone.getByRole('heading',{name:'Module restricted'}).waitFor();
+  assert.deepEqual(errors,[]);
+});

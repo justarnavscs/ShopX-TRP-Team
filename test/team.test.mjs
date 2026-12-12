@@ -10,6 +10,7 @@ import {randomBytes} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {createTeam} from '../team/server.mjs';
 import {blank,saveProduct} from '../dist/core.mjs';
+import {bookReport,inventoryAccounting,ledgerReport} from '../dist/books.mjs';
 import {migrate} from '../dist/erp.mjs';
 const pass='fixture only - passphrase';
 const key=()=>randomBytes(12).toString('hex');
@@ -119,7 +120,7 @@ test('validated migration imports into an empty team once and preserves owner co
 test('role templates, custom roles, inventory limits and alerts are enforced per session',async t=>{
   const f=await fixture(t);await f.setup();const {owner}=f;
   const getRoles=async()=>(await owner('/api/team/staff')).body.roles;
-  assert.deepEqual(new Set((await getRoles()).map(x=>x.id)),new Set(['counter','inventory-view','stock-manager','counter-lead']));
+  assert.deepEqual(new Set((await getRoles()).map(x=>x.id)),new Set(['counter','inventory-view','stock-manager','counter-lead','accountant']));
   assert.equal((await owner('/api/team/role',{id:'counter',name:'Modified',permissions:['stock']})).status,403);
   assert.equal((await owner('/api/team/role',{name:'Invalid',permissions:['owner']})).status,400);
   assert.equal((await owner('/api/team/role',{name:'Receiving trainee',permissions:['products','lowStock']})).status,200);
@@ -181,6 +182,86 @@ test('owner operations with no return value commit and retry as null',async t=>{
   assert.equal(retry.body.workspace.parties.length,1);
 });
 
+test('owner stock counts: read-only preview, forced rollback, retry, stale snapshot and exact reconciliation',async t=>{
+  const f=await fixture(t), {owner}=f;
+  await f.setup();
+  const api='/api/commands', review='/api/team/physical-count/preview';
+  const state=async()=>(await owner('/api/workspace')).body.workspace;
+  const created=await owner(api,{type:'product',key:key(),rev:0,
+    payload:{sku:'TEA',name:'Tea',price:'10',tax:'0',reorder:'1',stock:'2',cost:'0.01'}});
+  const id=created.body.result;
+  // Three units worth 4 paise. Rounding unit cost before multiplying would lose a paisa.
+  assert.equal((await owner(api,{type:'stock',key:key(),rev:1,
+    payload:{id,direction:'receive',quantity:'1',cost:'0.02',method:'Cash',reason:'Shipment'}})).status,200);
+  const initial=await state();
+  const draft={id,rev:2,counted:'1',reason:'Shelf check'};
+  const cmd=(preview,rev=preview.count.rev)=>({key:key(),type:'physical-count',rev,payload:{...preview,confirmed:true}});
+  const preview=await owner(review,draft);
+  assert.equal(preview.status,200);
+  const c=preview.body.count;
+  assert.deepEqual([c.stock,c.counted,c.delta,c.amount,c.closing],[3,1,-2,-3,1]);
+  const request=cmd(preview.body);
+  const staff=f.browser(),email='stock@example.test';
+  const code=(await owner('/api/team/invite',{email,role:'stock-manager'})).body.link.split('#join=')[1];
+  assert.equal((await staff('/api/auth/join',{email,password:pass,code})).status,200);
+  assert.equal((await staff(review,draft)).status,403);
+  assert.equal((await staff(api,request)).status,403);
+  assert.equal((await owner(api,{...request,payload:preview.body})).status,422);
+  assert.equal((await owner(api,cmd({...preview.body,count:{...c,reason:'Different reason'}}))).status,409);
+  assert.equal((await owner(api,cmd({...preview.body,count:{...c,amount:-2}}))).status,409);
+  assert.equal((await owner(api,cmd({...preview.body,expires:0}))).status,409);
+  for(const fields of [{counted:-1},{counted:1.5},{counted:[1]},{counted:1000001},{reason:' '},{cost:'1'}])
+    assert.equal((await owner(review,{...draft,...fields})).status,422);
+  assert.deepEqual(await state(),initial);
+  // Abort after the company UPDATE, while storing the retry receipt. Neither can persist alone.
+  const db=new DatabaseSync(join(f.directory,'shopx.sqlite'));
+  try{
+    db.exec("CREATE TRIGGER count_failure BEFORE INSERT ON retries BEGIN SELECT RAISE(ABORT,'fixture'); END");
+    assert.equal((await owner(api,request)).status,500);
+    assert.deepEqual(await state(),initial);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM retries WHERE key=?').get(request.key).n,0);
+    db.exec('DROP TRIGGER count_failure');
+  }finally{db.close();}
+  const recorded=await owner(api,request);
+  assert.equal(recorded.status,200);
+  const {workspace:w,result:ref}=recorded.body;
+  assert.match(ref,/^PC-[0-9a-f]{24}$/);
+  assert.deepEqual([w.rev,w.products[0].stock,w.products[0].value],[3,1,1]);
+  assert.deepEqual(w.journal[0].lines,[['Inventory',0,3],['Stock adjustments',3,0]]);
+  assert.deepEqual([w.stockLog[0].quantity,w.stockLog[0].value],[-2,-3]);
+  assert.ok([w.audit[0],w.journal[0],w.stockLog[0]].every(r=>r.ref===ref));
+  assert.equal(w.stockLog[0].date,c.date);
+  assert.equal(w.journal[0].date,c.date);
+  assert.equal(w.audit[0].actor,initial.audit[0].actor);
+  assert.match(w.audit[0].detail,/3 → 1 .*Shelf check/);
+  assert.equal((await owner(api,cmd(preview.body))).status,409);
+  assert.equal((await owner(api,cmd(preview.body,w.rev))).status,409);
+  assert.equal((await owner(review,draft)).status,409);
+  const match=(await owner(review,{...draft,rev:w.rev})).body;
+  await f.restart();
+  assert.equal((await owner(api,request)).body.result,ref);
+  assert.equal((await owner(api,cmd(match))).status,409);
+  assert.deepEqual(await state(),w);
+  const fresh=(await owner(review,{...draft,rev:w.rev})).body;
+  const same=(await owner(api,cmd(fresh))).body.workspace;
+  assert.deepEqual(same.journal,w.journal);
+  assert.deepEqual(same.stockLog,w.stockLog);
+  assert.equal(same.audit.length,w.audit.length+1);
+  const empty=(await owner(review,{...draft,rev:same.rev,counted:'0'})).body;
+  const zero=(await owner(api,cmd(empty))).body.workspace;
+  assert.deepEqual([zero.products[0].value,zero.products[0].stock],[0,0]);
+  for(const cost of [undefined,'','0','-1','2.001'])assert.equal((await owner(review,{...draft,rev:zero.rev,cost})).status,422);
+  const found=(await owner(review,{...draft,rev:zero.rev,counted:'4',cost:'1.75'})).body;
+  const surplus=(await owner(api,cmd(found))).body.workspace;
+  assert.deepEqual(surplus.journal[0].lines,[['Inventory',700,0],['Stock adjustments',0,700]]);
+  assert.deepEqual([surplus.products[0].stock,surplus.products[0].value],[4,700]);
+  const added=(await owner(review,{...draft,rev:surplus.rev,counted:'6'})).body;
+  assert.equal(added.count.amount,350);
+  const final=(await owner(api,cmd(added))).body.workspace;
+  const inventory=final.journal.flatMap(j=>j.lines).reduce((sum,[a,d,c])=>a==='Inventory'?sum+d-c:sum,0);
+  assert.equal(inventory,1050);
+  assert.equal(final.products[0].value,inventory);
+});
 test('two terminals cannot sell the same last unit',async t=>{
   const f=await fixture(t);await f.setup();
   const create=await f.owner('/api/commands',{key:key(),type:'product',rev:0,
@@ -296,4 +377,65 @@ test('paid sales transfers: owner review, exact prices, atomic posting, overlap,
   assert.equal((await third.owner('/api/team/import',{workspace:duplicate})).status,409);
   assert.equal((await third.owner('/api/team/import',{workspace:after})).status,200);
   assert.equal((await third.owner(endpoint+'/preview',{csv:template+a})).body.existing.length,1);
+});
+
+test('Accountant receives matching posted balances, not raw documents, edits, settings or staff details',async t=>{
+  const f=await fixture(t);await f.setup();
+  const {owner}=f,reviewer=f.browser(),email='review@example.test';
+  let rev=0;
+  async function record(type,payload){
+    const r=await owner('/api/commands',{type,payload,rev,key:key()});
+    assert.equal(r.status,200,JSON.stringify(r.body.error));
+    rev=r.body.workspace.rev;
+    return r.body.result;
+  }
+  await record('store',{name:'Fixture shop',taxLabel:'Tax',taxId:'PRIVATE-TAX',address:'PRIVATE-ADDRESS'});
+  const id=await record('product',{sku:'TEA',name:'Tea',barcode:'56189990',price:'100',tax:'0',reorder:'3',stock:'5',cost:'50'});
+  await record('sale',{cart:[{id,quantity:2}],method:'Cash',customer:'PRIVATE-CUSTOMER'});
+  await record('expense',{description:'PRIVATE-NARRATION',amount:'19',method:'Cash'});
+  await record('save-ledger',{name:'Consulting',group:'Other income sources'});
+  await record('create-centre',{name:'East'});
+  const invite=await owner('/api/team/invite',{email,role:'accountant'});
+  assert.equal(invite.status,200);
+  assert.equal((await reviewer('/api/auth/join',{email,password:pass,code:invite.body.link.split('#join=')[1]})).status,200);
+  const full=(await owner('/api/workspace')).body.workspace;
+  const read=(await reviewer('/api/workspace')).body,visible=read.workspace;
+  assert.equal(read.access.owner,false);
+  assert.deepEqual(read.access.flags,['financeRead']);
+  assert.deepEqual(new Set(read.access.permissions),new Set(['Reports','Chart of accounts','Ledger explorer','Inventory accounting']));
+  assert.deepEqual(bookReport(visible),bookReport(full));
+  assert.equal(bookReport(visible).profit,8100);
+  assert.equal(ledgerReport(visible,'Cash').closing,18100);
+  assert.equal(inventoryAccounting(visible).register,15000);
+  assert.equal(inventoryAccounting(visible).variance,0);
+  assert.equal(visible.costCentres[0].name,'East');
+  assert.equal(visible.ledgerAccounts[0].name,'Consulting');
+  assert.doesNotMatch(JSON.stringify(read),/PRIVATE-|56189990|@example\.test/);
+  assert.ok(visible.journal.every(j=>/^J-\d+$/.test(j.ref)));
+  assert.ok(full.journal.some(j=>j.ref==='PRIVATE-NARRATION'));
+  for(const field of ['invoices','purchases','creditNotes','debitNotes','vouchers','bank','members','roles','audit','parties','plans','orders','stockLog'])
+    assert.deepEqual(visible[field],[],field);
+  for(const path of ['staff','upi-profile','sales-transfer','catalogue/template'])
+    assert.equal((await reviewer('/api/team/'+path)).status,403,path);
+  for(const path of ['import','invite','revoke','role','staff-role','alert-settings','upi-quote','upi-profile','sales-transfer/preview','catalogue/preview'])
+    assert.equal((await reviewer('/api/team/'+path,{})).status,403,path);
+  for(const type of ['sale','stock','archive','product','expense','voucher','create-centre','create-group','save-ledger','toggle-ledger','store','restore','bank-import'])
+    assert.equal((await reviewer('/api/commands',{type,payload:{},key:key(),rev})).status,403,type);
+  assert.deepEqual((await owner('/api/workspace')).body.workspace,full);
+  for(const blocked of ['sell','products','stock']) {
+    assert.equal((await owner('/api/team/role',{name:'Invalid '+blocked,permissions:['financeRead',blocked]})).status,400);
+  }
+  assert.equal((await owner('/api/team/role',{name:'Finance alerts',permissions:['financeRead','lowStock']})).status,200);
+  const custom=(await owner('/api/team/staff')).body.roles.find(r=>r.name==='Finance alerts');
+  assert.equal((await owner('/api/team/staff-role',{email,role:custom.id})).status,200);
+  assert.equal((await reviewer('/api/workspace')).body.access.alerts.low[0].sku,'TEA');
+  await f.restart();
+  assert.equal((await reviewer('/api/workspace')).body.access.name,'Finance alerts');
+  assert.equal((await owner('/api/team/staff-role',{email,role:'inventory-view'})).status,200);
+  const changed=(await reviewer('/api/workspace')).body;
+  assert.deepEqual(changed.workspace.journal,[]);
+  assert.equal(changed.workspace.products[0].value,0);
+  assert.ok(!changed.access.permissions.includes('Reports'));
+  assert.equal((await owner('/api/team/revoke',{email})).status,200);
+  assert.equal((await reviewer('/api/workspace')).status,401);
 });

@@ -4,7 +4,7 @@ import {groups,ledgerIndex,ledgerName,groupPath,centreName,bookReport,budgetResu
   verifyBooks,voucherTypeOptions,voucherAccounts,VOUCHER_TYPES} from './books.mjs';
 
 export function booksUi(ui) {
-  const {state:S,period,allowed,permit,title,panel,heading,actions,button,link,pill,table,cell,numeric,
+  const {readOnlyBooks=()=>false,state:S,period,allowed,permit,title,panel,heading,actions,button,link,pill,table,cell,numeric,
     moneyRow,field,input,select,opt,decimal,form,fields,notice,errorBox,formatted,escape,
     dialog,update,render,csv,openSource,notify} = ui;
   let ledgerSelection={id:'Cash',centre:'',from:'',through:''};
@@ -23,24 +23,25 @@ export function booksUi(ui) {
   const jumpAccount=(text,id)=>allowed('ledger')?button(text,'ledger-open',{id,kind:'flat'}):escape(text);
   const toolbarContent=children=>'<div class="erp-actions">'+children+'</div>';
   function chartPage() {
+    const view=readOnlyBooks();
     const s=S(), groupsBy=groups(s), ledger=ledgerIndex(s);
     const search=toolbarContent('<input type="search" id="master-search" aria-label="Filter chart" placeholder="Filter ledgers or groups">');
     const rows=ledger.map(a=>cell(jumpAccount(a.name,a.id))+cell(escape(groupPath(s,a.group)))+cell(escape(a.kind))+
       cell(pill(a.control?'Control account':a.active?'Active':'Archived',a.active?'neutral':'warn'))+
-      cell(!a.builtin?actions([button('Edit','edit-ledger',{id:a.id,kind:'flat'}),
-        button(a.active?'Archive':'Activate','toggle-ledger',{id:a.id,kind:'flat'})]):''));
-    return title('Chart of accounts','Organize ledgers into groups and link balances to source entries.',actions([
+      (view?'':cell(!a.builtin?actions([button('Edit','edit-ledger',{id:a.id,kind:'flat'}),
+        button(a.active?'Archive':'Activate','toggle-ledger',{id:a.id,kind:'flat'})]):'')));
+    return title('Chart of accounts',view?'Select a ledger to inspect its postings.':'Organize ledgers into groups and link balances to source entries.',view?'':actions([
       button('New group','new-group'),button('New ledger','new-ledger',{kind:'primary',icon:'plus'})]))+
       panel(heading('Ledgers',qty(ledger.length)+' accounts')+search+
-        '<div id="master-register">'+table(['Ledger','Group path','Account class','Use','Actions'],rows)+'</div>')+
+        '<div id="master-register">'+table(['Ledger','Group path','Account class','Use',...(view?[]:['Actions'])],rows)+'</div>')+
       reg('Account groups',groupsBy.map(g=>cell(escape(g.name))+cell(escape(g.parent?groupPath(s,g.parent):'Root'))+cell(escape(g.kind))),['Group','Parent','Class'])+
-      panel(heading('Cost centres','Tag voucher lines and track actual amounts by centre.',button('New cost centre','new-centre'))+
-        table(['Name','Reference'],s.costCentres.map(c=>cell(escape(c.name))+cell(escape(c.id))),'Create a centre to track a team, branch, or project.'));
+      panel(heading('Cost centres',view?'Review cost-centre names and references.':'Tag voucher lines and track actual amounts by centre.',view?'':button('New cost centre','new-centre'))+
+        table(['Name','Reference'],s.costCentres.map(c=>cell(escape(c.name))+cell(escape(c.id))),view?'No cost centres.':'Create a centre to track a team, branch, or project.'));
   }
   function inventoryAccountingPage() {
     permit('inventory-books');
     const header=title('Inventory accounting','Current stock at cost compared with all posted Inventory entries.',
-      link('Manage inventory','inventory'));
+      allowed('inventory')?link(readOnlyBooks()?'View inventory':'Manage inventory','inventory'):'');
     let report;
     try { report=inventoryAccounting(S()); }
     catch { return header+panel(notice('Cannot compare stock and ledger values safely. Check costs and posted amounts in the source records.')); }
@@ -58,7 +59,7 @@ export function booksUi(ui) {
       (variance?'<p class="notice error">The ledger is '+(variance>0?'above':'below')+' stock by '+value(Math.abs(variance))+'. Review the source postings before making corrections.</p>':
         notice('The recorded totals agree. This does not verify physical quantities or individual costs.')))+
       panel(heading('Valuation by SKU','Active items at or below their reorder point appear first. Unit costs are rounded for display. Totals use the recorded moving-average stock value.',
-        link('Review low stock','inventory/low'))+
+        allowed('inventory')?link('Review low stock','inventory/low'):'')+
         table(['Product / SKU','~On hand','~Reorder at','Status','~Avg. cost','~Stock value'],products,'No products in the register.'))+
       panel(heading('Inventory postings','Latest 25 by posting date. Choose a reference to see its journal entry. Report filters do not apply here.')+
         table(['Date','Reference','Posting','~Debit','~Credit','~Balance'],rows,'No posted changes to Inventory.'));
@@ -69,7 +70,7 @@ export function booksUi(ui) {
     const book=ledgerReport(s,id,filter);
     const rows=book.rows.map(j=>cell(formatted(j.date))+cell(button(j.ref,'source-entry',{id:j.id,kind:'flat'}))+
       cell(escape(j.type))+numeric(j.debit?value(j.debit):'—')+numeric(j.credit?value(j.credit):'—')+numeric(balance(j.balance)));
-    return title('Ledger explorer','Follow opening balance, postings and closing balance by account.',button('Export ledger','csv-ledger',{kind:'primary',icon:'download'}))+
+    return title('Ledger explorer','Follow opening balance, postings and closing balance by account.',readOnlyBooks()?'':button('Export ledger','csv-ledger',{kind:'primary',icon:'download'}))+
       panel(heading('Ledger selection')+form('ledger-filter',fields([
         field('Ledger',select('id',ledgerOpts(id))),field('Cost centre',select('centre',centreOpts(filter.centre))),
         field('From',input('from',{type:'date',value:filter.from})),field('Through',input('through',{type:'date',value:filter.through}))
@@ -135,8 +136,11 @@ export function booksUi(ui) {
       panel(heading('Voucher types','Each custom type uses the controls of its base voucher type.')+
         table(['Type','Base'],voucherTypeOptions(s).map(t=>cell(escape(t.name))+cell(escape(t.base)))));
   }
+  function permitChartEdit(){
+    permit('chart');requireThat(!readOnlyBooks(),'This role cannot edit the chart.');
+  }
   function newLedger(id) {
-    permit('chart');
+    permitChartEdit();
     const current=S().ledgerAccounts.find(a=>a.id===id);
     dialog(current?'Edit ledger':'New ledger',form('save-ledger',fields([
       field('Ledger name',input('name',{required:true,value:current?.name})),
@@ -260,11 +264,11 @@ export function booksUi(ui) {
     'scenario-filter'(data){permit('planning');requireThat(validDate(data.through),'Choose a valid forecast date.');scenario=data.scenario;forecastThrough=data.through;render();}
   };
   const triggers={
-    'new-group'(){permit('chart');namedDialog('create-group','New account group',field('Parent group',select('parent',groupOpts())));},
+    'new-group'(){permitChartEdit();namedDialog('create-group','New account group',field('Parent group',select('parent',groupOpts())));},
     'new-ledger':()=>newLedger(),
     'edit-ledger':newLedger,
     async 'toggle-ledger'(id){await update('chart','toggle-ledger',{id});return 'Ledger availability updated.';},
-    'new-centre'(){permit('chart');namedDialog('create-centre','New cost centre');},
+    'new-centre'(){permitChartEdit();namedDialog('create-centre','New cost centre');},
     'new-scenario'(){permit('planning');namedDialog('create-scenario','New planning scenario');},
     'new-budget'(){
       permit('planning');
@@ -310,7 +314,7 @@ export function booksUi(ui) {
     },
     'source-entry':sourceEntry,
     'csv-ledger'(){
-      permit('ledger');
+      permit('ledger');requireThat(!readOnlyBooks(),'This role cannot export ledgers.');
       const data=ledgerReport(S(),ledgerSelection.id,ledgerSelection);
       csv('shopx-ledger.csv',[['date','reference','posting','debit INR','credit INR','signed balance INR'],
         ['',data.info.name,'Opening','','',data.opening/100],...data.rows.map(e=>[e.date,e.ref,e.type,e.debit/100,e.credit/100,e.balance/100]),

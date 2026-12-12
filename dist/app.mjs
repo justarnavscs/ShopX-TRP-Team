@@ -2,7 +2,7 @@
 import {METHODS,PERMISSIONS,accountKeys,money,today,id,initializeMoneyCore,moneyEngine,requireThat,blank,priced,outstanding,billStatus,stockState,balances,dateOffset,validateBackup,validDate,toCount,toCents,cashMovement} from './core.mjs';
 import {localRequest,pickCompany,newCompany,importCompany} from './local.mjs';
 import {shared,teamRequest,teamAuth} from './team-client.mjs';
-import {TEAM_PERMISSION_LABELS} from './team-roles.mjs';
+import {TEAM_PERMISSION_LABELS,teamWrites} from './team-roles.mjs';
 import {upiQrData} from './upi.mjs';
 import {counterView} from './counter-ui.mjs';
 import {matchCode,validProductPhoto,productThumbnail} from './counter.mjs';
@@ -110,12 +110,13 @@ state = {...blank(),members:[]};
 function allowed(route,workspace=state) {
   if (['privacy','about','role-exit'].includes(route)) return true;
   if (!access) return false;
-  if (route==='inventory-books') return shared&&access.owner===true&&!role;
+  if (route==='inventory-books') return shared&&!role&&(access.owner===true||access.flags?.includes('financeRead'));
   if (!role) return access.owner || access.permissions.includes(names[route]);
   return route !== 'settings' && workspace.roles.find(r=>r.id===role)?.permissions.includes(names[route]);
 }
 const matchingRole = () => state.roles.find(r=>r.id===role);
 const teamCan=flag=>!shared||!!(access?.owner||access?.flags?.includes(flag));
+const readOnlyBooks=()=>shared&&!access?.owner&&!!access?.flags?.includes('financeRead');
 let teamRoles=[], pendingCatalogue=null;
 const permitted = route => requireThat(allowed(route),'This action is unavailable for your role.');
 const request=shared?teamRequest:localRequest;
@@ -123,11 +124,14 @@ const openTeamAuth=shared?teamAuth($,esc,refresh):null;
 async function refresh() {
   try {
     const response=await request('./api/workspace');
+    if(shared&&access&&JSON.stringify(access.flags)!==JSON.stringify(response.access.flags)) {
+      closeDialog(); clearCart(); pendingWrite=null; pendingBackup=null; pendingCatalogue=null; expert.reset();
+    }
     state=response.workspace; access=response.access; company=response.company; companyList=response.companies; storageError=''; teamLoginNeeded=false;
     if (role&&!matchingRole()) role='';
     if (!allowed(route())) {
       const first=links.flatMap(([,items])=>items).find(([path])=>allowed(path));
-      if (first) location.hash=first[0];
+      if (first) location.hash=readOnlyBooks()?'reports':first[0];
     }
     render();
   } catch (error) {
@@ -150,6 +154,7 @@ async function refresh() {
 }
 async function update(route,type,payload) {
   permitted(route);
+  requireThat(!readOnlyBooks(),'This role is read only.');
   requireThat(!working,'Wait for the previous change to finish.');
   const signature=JSON.stringify({type,payload});
   const envelope=pendingWrite?.signature===signature?
@@ -397,7 +402,8 @@ function inventoryRows() {
     cell('<code>'+esc(p.sku)+'</code>')+numeric(qty(p.stock))+numeric(money(p.price))+(showValue?numeric(money(p.value)):'')+
     cell(statusPill(stockState(p)))+cell(actions([
       ...(teamCan('products')?[button('Edit','edit-product',{id:p.id,kind:'flat'})]:[]),
-      ...(teamCan('stock')?[button('Stock','stock',{id:p.id,kind:'flat',disabled:p.archived})]:[])
+      ...(teamCan('stock')?[button('Stock','stock',{id:p.id,kind:'flat',disabled:p.archived})]:[]),
+      ...(shared&&access?.owner&&!role&&!p.archived?[button('Count','physical-count',{id:p.id,kind:'flat'})]:[])
     ]))),'No products match. Check the search or ask the owner to add products.');
 }
 function inventory() {
@@ -571,7 +577,7 @@ function sourceButton(ref) {
     (allowed('accounting')&&state.creditNotes.some(n=>n.id===ref)))return button('Open return note','note-view',{id:ref});
   return '';
 }
-const expert=booksUi({state:()=>state,period:()=>reportPeriod,allowed,permit:permitted,title,panel,heading:panelHead,actions,
+const expert=booksUi({readOnlyBooks,state:()=>state,period:()=>reportPeriod,allowed,permit:permitted,title,panel,heading:panelHead,actions,
   button,link,pill,table,cell,numeric,moneyRow:totalRow,field,input,select,opt,decimal,form,fields:panelGrid,
   notice,errorBox,formatted,escape:esc,dialog:openDialog,update,render,csv,openSource:sourceButton,notify:toast});
 const pages={overview,pos,inventory,orders,accounting,bank,purchases:purchasesPage,parties:partiesPage,
@@ -588,7 +594,8 @@ function render() {
     if (!$('content').querySelector('[data-team-auth]')) openTeamAuth();
     return;
   }
-  $('content').innerHTML=roleBar+warning+(needsAccess?
+  const readOnly=readOnlyBooks()?notice('Read-only books · Posted entries and stock values. Journal references are private report numbers, not original bills.'):'';
+  $('content').innerHTML=roleBar+warning+readOnly+(needsAccess?
     title('ShopX workspace',storageError?(shared?'Check the ShopX server to continue.':'Open browser storage to continue.'):'Opening your workspace…',retry):
     allowed(page)?pages[page]():title('Module restricted','This module is unavailable for your role.'))+
     (access&&storageError?retry:'');
@@ -618,7 +625,7 @@ function quickLinks(term='') {
     ...((allowed('vouchers')?state.vouchers:[]).filter(a=>matches(a.id)||matches(a.note)).map(a=>['view-voucher',a.id,'Voucher · '+a.id+' · '+a.note])),
     ...(((allowed('accounting')||allowed('pos'))?state.invoices:[]).filter(a=>matches(a.id)||matches(a.customer)).map(a=>['bill',a.id,'Receipt · '+a.id+' · '+a.customer])),
     ...((allowed('parties')?state.parties:[]).filter(a=>matches(a.id)||matches(a.name)).map(a=>['edit-party',a.id,'Party · '+a.name])),
-    ...((allowed('inventory')?state.products:[]).filter(a=>matches(a.sku)||matches(a.name)).map(a=>['edit-product',a.id,'Product · '+a.name]))
+    ...((allowed('inventory')&&teamCan('products')?state.products:[]).filter(a=>matches(a.sku)||matches(a.name)).map(a=>['edit-product',a.id,'Product · '+a.name]))
   ].slice(0,14).map(([act,id,name])=>button(name,act,{id,kind:'flat'}));
   return [...screens,...records].join('')||empty('No matching screens or records.');
 }
@@ -664,6 +671,40 @@ function productDialog(p,prefill='') {
     (prefill?'<div class="layout-gap">'+button('Back to scanner','counter-scan',{id:prefill})+'</div>':'')+
     (p?'<div class="layout-gap">'+button(p.archived?'Restore product':'Archive product','archive',{id:p.id,kind:p.archived?'':'danger',disabled:!p.archived&&p.stock>0})+
       (!p.archived&&p.stock>0?'<p class="subtle">Products with stock can be archived after their quantity reaches zero.</p>':'')+'</div>':''));
+}
+const countReviews=new WeakMap();
+function physicalCountDialog(id) {
+  permitted('inventory');
+  requireThat(shared&&access?.owner&&!role,'Only the Team owner can reconcile physical counts.');
+  requireThat(!pendingWrite&&!working,'Finish the pending save before counting.');
+  const p=state.products.find(p=>p.id===id&&!p.archived);
+  requireThat(p,'Choose an active product.');
+  openDialog('Physical count · '+p.sku,
+    notice(esc(p.name)+' · '+qty(p.stock)+' on hand · '+money(p.value)+' in stock · revision '+state.rev)+
+    form('count-preview',field('Units counted',quantity('counted',''),'Enter the total you counted, not the difference.')+
+      (!p.stock?field('Unit cost (₹)',decimal('cost','',false),'Required only if you found stock. Use the cost, not the selling price.'):'')+
+      field('Reason or count reference',input('reason',{required:true,max:100})),'Review count',id));
+}
+function reviewCount(preview) {
+  const c=preview.count;
+  const posting=c.amount>0?'Debit Inventory · Credit Stock adjustments':
+    c.amount<0?'Debit Stock adjustments · Credit Inventory':
+    c.delta?'Stock quantity changes only. No journal entry.':'Exact match. Only the activity log changes.';
+  openDialog('Review count · '+c.sku,
+    '<div class="stack">'+notice(esc(c.name)+' · '+formatted(c.date)+' (IST) · revision '+c.rev)+
+    '<div class="total-row grand"><span>Units on hand → counted</span><strong>'+qty(c.stock)+' → '+qty(c.counted)+'</strong></div>'+
+    '<div class="total-row"><span>Unit variance</span><strong>'+(c.delta>0?'+':'')+qty(c.delta)+'</strong></div>'+
+    totalRow('Current stock value',c.value)+totalRow('Value change',c.amount)+totalRow('New stock value',c.closing,true)+
+    notice((c.cost?'Unit cost: ₹'+esc(c.cost)+'. ':c.stock?'Moving weighted-average cost. ':'')+posting)+
+    notice('Reason: '+esc(c.reason))+
+    form('count-confirm','<label class="checkbox"><input type="checkbox" name="confirmed" required> I checked the count and the difference.</label>',
+      c.delta?'Post stock adjustment':'Record matching count')+'</div>');
+  const review=$('dialog-body').querySelector('form[data-form="count-confirm"]');
+  countReviews.set(review,preview);
+  const heading=$('dialog-title');
+  heading.tabIndex=-1;
+  heading.focus();
+  $('dialog-body').scrollTop=dialog.scrollTop=0;
 }
 function stockDialog(p) {
   openDialog('Stock movement · '+p.sku,notice(esc(p.name)+' · '+qty(p.stock)+' units on hand')+'<div class="layout-gap">'+
@@ -933,6 +974,17 @@ const formHandlers = {
     }
     return 'Product saved.';
   },
+  async 'count-preview'(data,element) {
+    const preview=await teamRequest('./api/team/physical-count/preview',
+      JSON.stringify({...data,id:element.dataset.id,rev:state.rev}));
+    if(dialog.open&&element.isConnected)reviewCount(preview);
+  },
+  async 'count-confirm'(data,element) {
+    const preview=countReviews.get(element);
+    requireThat(preview&&data.confirmed==='on','Review and confirm the count first.');
+    const ref=await update('inventory','physical-count',{...preview,confirmed:true});
+    return 'Count recorded · '+ref;
+  },
   async stock(data,element) {
     await update('inventory','stock',{...data,id:element.dataset.id});
     return 'Stock movement recorded.';
@@ -1127,7 +1179,17 @@ function teamRoleDialog(record=null,duplicate=false) {
   const checks=Object.entries(TEAM_PERMISSION_LABELS).map(([key,label])=>'<label class="checkbox"><input type="checkbox" name="permissions" value="'+
     esc(key)+'"'+(selected.includes(key)?' checked':'')+'>'+esc(label)+'</label>').join('');
   openDialog(record&&!duplicate?'Edit role':'Create custom role',
+    notice('Read-only books shows financial amounts and stock costs. Selecting it clears and disables all write permissions.')+
     form('team-role',field('Role name',input('name',{value:duplicate?record.name+' copy':record?.name,required:true,max:60}))+panelGrid([checks]),'Save role',duplicate?'':record?.id));
+  const finance=dialog.querySelector('input[name="permissions"][value="financeRead"]');
+  const lockWrites=()=>{
+    for(const flag of teamWrites){
+      const input=dialog.querySelector('input[name="permissions"][value="'+flag+'"]');
+      input.disabled=finance.checked;
+      if(finance.checked)input.checked=false;
+    }
+  };
+  finance.addEventListener('change',lockWrites);lockWrites();
 }
 function teamRoleOptions(selected){
   return select('role',teamRoles.map(r=>opt(r.name,r.id,r.id===selected)).join(''));
@@ -1292,7 +1354,7 @@ const uiActions = {
     teamRoles=roles;
     const byId=id=>roles.find(r=>r.id===id);
     const people=[...staff.map(a=>({...a,status:a.active?'Active':'Revoked'})),...invites.map(a=>({...a,status:'Invite pending'}))];
-    openDialog('Manage staff',notice('Invite staff and choose what each person can do. Only you can manage roles, settings, backups and the books.')+
+    openDialog('Manage staff',notice('Invite staff and choose what each person can do. Only you can manage roles, settings and backups. Read-only books reveal amounts and stock costs.')+
       '<div class="layout-gap">'+form('team-invite',panelGrid([
         field('Staff email',input('email',{type:'email',required:true,max:254})),field('Role',teamRoleOptions('counter'))]),'Create invite')+'</div>'+
       '<div class="layout-gap">'+table(['Email','Status','Role','Action'],people.map(a=>cell(esc(a.email))+cell(esc(a.status))+cell(esc(byId(a.role)?.name||'Staff'))+
@@ -1380,6 +1442,7 @@ const uiActions = {
   async 'lock-confirm'() { await update('settings','lock',{date:pendingClose}); return 'Period closed.'; },
   'csv-financial'() {
     permitted('reports');
+    requireThat(!readOnlyBooks(),'This role cannot export reports.');
     const through=reportPeriod.through||today(), r=report(state,reportPeriod.from,through);
     csv('shopx-financial-'+through+'.csv',[['Report','Account','Amount INR'],
       ...Object.entries(r.period).map(([a,v])=>['Period movement · debit positive',ledgerName(state,a),v/100]),
@@ -1401,6 +1464,7 @@ const uiActions = {
   },
   'new-product':()=>{permitted('inventory');requireThat(teamCan('products'),'You do not have product edit access.');productDialog();},
   'edit-product':p=>{permitted('inventory');requireThat(teamCan('products'),'You do not have product edit access.');productDialog(state.products.find(r=>r.id===p));},
+  'physical-count':physicalCountDialog,
   stock:p=>{permitted('inventory');requireThat(teamCan('stock'),'You do not have stock edit access.');stockDialog(state.products.find(r=>r.id===p));},
   async archive(productId) {
     await update('inventory','archive',{id:productId});
@@ -1685,20 +1749,32 @@ function agingTable(rows) {
 function reportsPage() {
   const through=reportPeriod.through||today();
   const data=report(state,reportPeriod.from,through);
-  const agingRows=aging(state,through);
+  const finance=readOnlyBooks();
+  const agingRows=finance?[]:aging(state,through);
   const profitRows=[...data.income,...data.expenses.map(([name,value,id])=>[name,-value,id]),['Operating result',data.profit]];
-  const ledgerRows=state.journal.filter(j=>inReport(j.date)).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,50);
+  const ledgerRows=state.journal.filter(j=>inReport(j.date)&&j.date<=through).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,50);
   const values=rows=>rows.map(([name,val,id])=>cell(id&&allowed('ledger')?button(name,'ledger-open',{id,kind:'flat'}):esc(name))+numeric(money(val)));
   const position=(name,rows)=>panel(panelHead(name)+table(['Account','~Balance'],values([...rows,['Total',sum(rows,r=>r[1])]])));
-  return title('Reports','Review financial statements, aging and the day book.',button('Export financial report','csv-financial',{kind:'primary',icon:'download'}))+
-    panel(panelHead('Reporting period','Profit and loss uses the date range. Balance sheet and aging use the end date.')+periodFilters())+
+  const trial=()=> {
+    const accounts=ledgerIndex(state).filter(a=>data.asOf[a.id]);
+    const rows=accounts.map(a=>{
+      const amount=data.asOf[a.id];
+      return cell(button(a.name,'ledger-open',{id:a.id,kind:'flat'}))+numeric(amount>0?money(amount):'—')+numeric(amount<0?money(-amount):'—');
+    });
+    const debits=sum(accounts,a=>Math.max(0,data.asOf[a.id])),credits=sum(accounts,a=>Math.max(0,-data.asOf[a.id]));
+    rows.push(cell('<strong>Total</strong>')+numeric(money(debits))+numeric(money(credits)));
+    return panel(panelHead('Trial balance','Closing balances through '+formatted(through))+
+      table(['Account','~Debit','~Credit'],rows));
+  };
+  return title('Reports',finance?'Review posted financial statements, trial balance and the day book.':'Review financial statements, aging and the day book.',finance?'':button('Export financial report','csv-financial',{kind:'primary',icon:'download'}))+
+    panel(panelHead('Reporting period',finance?'Profit and loss uses the date range. Balance sheet and trial balance use the end date.':'Profit and loss uses the date range. Balance sheet and aging use the end date.')+periodFilters())+
     '<div class="layout-gap metric-grid">'+metric('Operating result',money(data.profit),'Selected period','trend')+
     metric('Receivables',money(data.asOf['Accounts receivable']),'Through '+formatted(through),'accounts')+
     metric('Payables',money(-data.asOf['Accounts payable']),'Through '+formatted(through),'accounts')+
     metric('Stock value',money(data.asOf.Inventory),'Through '+formatted(through),'inventory')+'</div>'+
     panel(panelHead('Profit and loss')+table(['Account','~Amount'],values(profitRows)))+
     '<div class="grid layout-gap">'+position('Balance sheet · Assets',data.assets)+position('Balance sheet · Liabilities and equity',[...data.liabilities,...data.equity])+'</div>'+
-    '<div class="layout-gap">'+panel(panelHead('Bill aging',formatted(through))+agingTable(agingRows))+'</div>'+
+    '<div class="layout-gap">'+(finance?trial():panel(panelHead('Bill aging',formatted(through))+agingTable(agingRows)))+'</div>'+
     panel(panelHead('Day book','Most recent 50 postings in the period')+table(['Date','Voucher','Reference','~Debit'],ledgerRows.map(j=>
       cell(formatted(j.date))+cell(esc(j.type))+cell(button(j.ref,'source-entry',{id:j.id,kind:'flat'}))+numeric(money(sum(j.lines,l=>l[1]))))));
 }
