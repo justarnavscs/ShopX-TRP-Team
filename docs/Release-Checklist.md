@@ -5,7 +5,8 @@
 1. On Node.js 24, run `npm test` for the ERP and shared server tests. They use synthetic data and a temporary SQLite database.
 2. For browser tests, run `npm ci`, `npx playwright install chromium` and `npm run test:browser`. The browser test opens separate desktop and mobile-size sessions for an owner and invited cashier.
 3. Run `cargo test --locked --manifest-path rust-core/Cargo.toml` if testing the Rust source. The Node suite also runs a smoke check of the compiled WebAssembly artifact.
-4. Verify the GitHub checks passed for the exact commit you plan to run.
+4. Verify the GitHub checks passed for the exact commit you plan to run. The host matrix runs the Node suite on Windows, macOS and Linux, including launcher start/stop, duplicate-host refusal, synthetic migration, owner login and restart. Browser tests on Ubuntu use Chromium with emulated viewports, not real phones. Check whether the certificate fixture was skipped when OpenSSL was absent.
+5. On each supported host, run `node team/server.mjs --check`, launch from the extracted folder and close with `stop`. Re-extract to another location and confirm the same test company survives under the same OS user. Practice migration on a **copy**, and check re-login and invitation renewal. See [Team setup](Team-Setup.md).
 
 ## On your real equipment before going live
 

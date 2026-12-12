@@ -5,11 +5,44 @@
 
 ### 1. Start on one computer
 
-1. Install **Node.js 24 LTS** on the host computer. Keep it updated.
-2. Unzip or clone the source. Open Terminal or CMD in that folder. Run `node team/server.mjs` (Windows users can also open `start-team.cmd`).
-3. Open the exact URL in the terminal, normally `http://127.0.0.1:8787/`, on that computer. This address is local to that computer and will not work on phones or other PCs.
-4. Enter the one-time **owner setup code** from the server console, company name, owner email, and a strong unique password (at least 12 characters; store it in a password manager). Keep the console and setup code private. Setup is disabled once it succeeds. Restarting before setup issues a new code.
-5. To stop the server, press Ctrl+C in the terminal. Use the same folder or explicit data directory on restart. If it looks like setup started over, stop and check the intended data path before creating any records.
+Install **Node.js 24 LTS** on the one computer that will hold the company. Expand the full archive, including `team/` and `dist/`. Do not open `dist/index.html` or run a static file server: that is not the shared application. The host needs no npm install. Staff only need a browser. No public service is created.
+
+**Before starting**, open Terminal or PowerShell in the extracted folder and run `node team/server.mjs --check`. It prints the selected data folder, whether it sees a database, and the configured URL without starting the service, creating a database or printing a code. This is a configuration check, not a database health check or proof of network access. If upgrading, verify the path before continuing.
+
+| Host | Start |
+| --- | --- |
+| Windows | Double-click `start-team.cmd` or run `.\start-team.cmd` in PowerShell. |
+| macOS | Run `sh ./start-team.command` in Terminal. A trusted executable copy can also be opened from Finder. If a ZIP lost its executable bit, use the Terminal command. Do not disable system security checks. |
+| Linux | In a terminal run `sh ./start-team.sh`. |
+| Any of these | From the extracted folder use `node team/server.mjs`. If a desktop shortcut cannot find Node, use a terminal where `node -v` reports v24 or newer. |
+
+1. Open the exact URL printed in the terminal, normally `http://127.0.0.1:8787/`. That URL works only on the host.
+2. **New company only:** enter the private one-time owner setup code from the console, company name, owner email, and a unique password of at least 12 characters. Store it in a password manager. The code changes on restart before setup and is not shown once setup succeeds. If you expected a login and see setup, **stop**. Verify the data location and OS account instead of starting over.
+3. **Stop and restart:** finish pending sales, type `stop` and press Enter in the host terminal, or press Ctrl+C. Wait for **ShopX stopped.** before copying data, updating, or shutting down. Run the same launcher with the same OS account and settings; expect **Sign in**, not owner setup. Another copy of this launcher cannot open the same folder while running. If the port is in use, check for a running instance first; don't create a different company to fix a port conflict.
+
+#### Data location and upgrading a previous Team installation
+
+Default folder for this host account, independent of the application version or extracted folder:
+
+- Windows: `%LOCALAPPDATA%\ShopX-TRP-Team`
+- macOS: `~/Library/Application Support/ShopX-TRP-Team`
+- Linux: `$XDG_DATA_HOME/shopx-trp-team`, normally `~/.local/share/shopx-trp-team`
+
+A private local folder supplied in `SHOPX_DATA` overrides these defaults. Use an absolute path. Avoid cloud-sync and network drives; all staff use one server, not separate database copies. Keep overrides in the same terminal when starting; double-click doesn't carry settings from a separate shell.
+
+If you already have a Team database in `.shopx-team`:
+
+1. Stop the previous server cleanly. Make an encrypted backup of the **whole** original folder. Never remove SQLite sidecar files by hand. If there are outstanding WAL or journal files, reopen and cleanly stop the old server before retrying.
+2. Either **keep using the original** by setting `SHOPX_DATA` to that existing folder on every launch, **or** copy it once using the commands below. Migration uses the default profile location unless you set `SHOPX_DATA` to a **new, nonexistent destination**. It refuses to overwrite any existing directory. Only the project folder and current directory are checked for older `.shopx-team` installations, so locate any other old copies yourself.
+3. From the new application directory, use the applicable command, replacing the example path with the original **directory**:
+
+   - PowerShell: `node team/server.mjs --migrate-from "C:\Old ShopX\.shopx-team"`
+   - macOS/Linux: `node team/server.mjs --migrate-from "$HOME/Old ShopX/.shopx-team"`
+
+4. Wait for **Verified copy**. Migration checks the company and SQLite integrity; the original is retained. Users, password hashes, roles and company records travel with the copy. Sessions and outstanding invitations are cleared in the copy: sign in again and issue new invites. If interrupted, keep the original and use a **different** new destination; never remove the pending marker to bypass checks.
+5. Run `--check` again, launch and verify the company, recent receipts, stock, staff permissions and balances before resuming work. If both copies are present the profile is preferred unless you set `SHOPX_DATA`. Keep the old copy protected and offline; do not enter sales in two copies. To roll back **before new entries**, stop the new server and explicitly select the old folder. After new entries, reconcile first to avoid losing sales.
+
+This is different from importing a **browser-only** backup (section 4).
 
 ### 2. Let staff connect on the same Wi-Fi
 
@@ -26,7 +59,21 @@ $env:SHOPX_TLS_KEY = "C:\secure\shopx-key.pem"
 node team/server.mjs
 ```
 
-On macOS/Linux, set the same variables using `export`. For a hostname with a public certificate or private trusted CA, provide the appropriate certificate chain in the PEM file. For server access on the go or Google account sign-in, use a separately configured deployment; neither is built into this LAN release.
+Equivalent macOS/Linux example:
+
+```sh
+export SHOPX_BIND=192.168.1.20
+export SHOPX_PORT=8787
+export SHOPX_ORIGIN=https://192.168.1.20:8787
+export SHOPX_TLS_CERT="$HOME/secure/shopx-cert.pem"
+export SHOPX_TLS_KEY="$HOME/secure/shopx-key.pem"
+node team/server.mjs --check
+node team/server.mjs
+```
+
+The launcher accepts one specific private IPv4 address (10.x, 172.16–31.x or 192.168.x) for Wi-Fi, not a wildcard or public listener. The URL must match the port and certificate, with no final slash. For a LAN hostname, make sure it resolves to that host on every device. Supply the server certificate followed by its chain in PEM format and a matching private key readable only by the server account. Keep both outside the repository. Preflight checks the key pair, server certificate dates and hostname, not trust on every client. Start from the same configured shell after each reboot.
+
+**Android / iPhone / iPad:** connect to the same trusted Wi-Fi. Open the printed HTTPS address in Chrome or Safari and verify the address with no certificate warning. Do not use localhost, the account-free URL or an invitation created while the server was still in localhost mode. The owner can now create invites at the HTTPS address. After joining, bookmark the base address, not the invite. Test with synthetic stock first. Team needs a live connection to the host and is not an offline client or a public internet deployment.
 
 ### 3. Invite a cashier
 
@@ -47,7 +94,7 @@ On macOS/Linux, set the same variables using `export`. For a hostname with a pub
 
 ### 5. Protect the server and recover
 
-- **Data location:** `.shopx-team/` next to your running directory by default; change it with `SHOPX_DATA` to a protected, persistent directory. On Linux/macOS it must be private to the operating-system account (0700). On Windows, restrict access to the service/owner account with NTFS permissions. This release does not encrypt the database on disk; use an encrypted disk or volume and protect host access.
+- **Data location:** use the profile directory or explicit `SHOPX_DATA` described in section 1. On Linux/macOS it must be private to the operating-system account (0700). On Windows, restrict access to the service/owner account with NTFS permissions. This release does not encrypt the database on disk; use an encrypted disk or volume and protect host access.
 - **Data-only backup:** **Settings → Download backup** exports a company JSON snapshot, not login credentials or the merchant UPI ID. Put it in encrypted, restricted storage. Restore to a fresh server before any company edits.
 - **Full server backup:** stop ShopX cleanly and copy the entire private data folder, then restart. Restrict and encrypt backups. To test, restore a copy on a different private machine or port; don't point two processes at one data file. An old backup may contain sessions or invitations that have not yet expired. A data-only restore is safer when past sessions or old staff access must not carry forward.
 - **Refresh after a conflict:** if another device saved first, refresh and review the result before retrying. When an action's outcome is uncertain, retry the same action once before entering it again. The server will recognize the retry.

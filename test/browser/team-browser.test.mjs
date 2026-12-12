@@ -29,6 +29,11 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   }
   try {
   await desktopPage.goto(origin);
+  for (const [width,height] of [[320,640],[768,1024],[1280,840]]) {
+    await desktopPage.setViewportSize({width,height});
+    await desktopPage.getByRole('button',{name:'Set up your company'}).waitFor();
+    assert.ok(await desktopPage.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Setup overflow at '+width);
+  }
   await desktopPage.getByLabel('Company name',{exact:true}).fill('Browser Fixture');
   await desktopPage.getByLabel('Setup code',{exact:true}).fill(app.setupCode);
   await desktopPage.getByLabel('Email',{exact:true}).fill('owner@example.test');

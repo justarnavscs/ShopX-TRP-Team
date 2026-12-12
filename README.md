@@ -10,7 +10,14 @@ Self-hosted retail workspace for billing, stock, purchases and bookkeeping. One 
 
 ## Start on a computer
 
-Install Node.js 24 LTS. From this directory, run `node team/server.mjs` (or double-click `start-team.cmd` on Windows). Open the exact address printed in the terminal, normally `http://127.0.0.1:8787/`. Use the private setup code in that terminal to create the owner account once. Team Edition is not hosted by default; the computer running it must stay on for staff to access it. For phones on the same Wi-Fi, follow the trusted HTTPS configuration in the linked Team Setup guide.
+Install Node.js 24 LTS. Extract the entire project and run `node team/server.mjs --check` from its directory. **Upgrading?** Check the data path first: older `.shopx-team` databases need an [explicit selection or verified copy](docs/Team-Setup.md#data-location-and-upgrading-a-previous-team-installation). New installs store data in your OS profile, outside the app folder.
+
+- **Windows:** double-click `start-team.cmd`.
+- **macOS:** run `sh ./start-team.command`.
+- **Linux:** run `sh ./start-team.sh`.
+- **All three:** `node team/server.mjs` works directly. To shut down, type `stop` and press Enter in the server terminal and wait for **ShopX stopped.**
+
+Open the exact address printed in the terminal, normally `http://127.0.0.1:8787/`. Use the private setup code in that terminal to create the owner account once. Team Edition is not hosted by default; the computer running it must stay on for staff to access it. For phones on the same Wi-Fi, follow the trusted HTTPS configuration in the linked Team Setup guide.
 
 Staff join via one-time private invitations from **Settings → Manage staff**. Choose a role template or create a custom role. The owner alone manages the books, payment destination, invitations and backup. One company per server is supported.
 

@@ -8,6 +8,7 @@ import {once} from 'node:events';
 import {createServer} from 'node:net';
 import {request} from 'node:https';
 import {execFileSync} from 'node:child_process';
+import {network} from '../team/launch.mjs';
 import {createTeam} from '../team/server.mjs';
 
 test('LAN configuration rejects plain HTTP; verified HTTPS marks sessions Secure',{timeout:15000},async t=>{
@@ -25,7 +26,12 @@ test('LAN configuration rejects plain HTTP; verified HTTPS marks sessions Secure
   const picker=createServer().listen(0,'127.0.0.1');
   await once(picker,'listening');const port=picker.address().port;await new Promise(r=>picker.close(r));
   const origin='https://127.0.0.1:'+port;
-  app=createTeam({directory:tmp,origin,tls:{key,cert,minVersion:'TLSv1.2'}});
+  const env={SHOPX_TLS_KEY:keyFile,SHOPX_TLS_CERT:certFile,SHOPX_PORT:String(port),SHOPX_ORIGIN:origin};
+  const {tls}=network(env);
+  assert.equal(tls.minVersion,'TLSv1.2');
+  assert.deepEqual(tls.key,key);
+  assert.throws(()=>network({...env,SHOPX_BIND:'192.168.1.2',SHOPX_ORIGIN:'https://192.168.1.2:'+port}),/certificate does not cover/);
+  app=createTeam({directory:tmp,origin,tls});
   app.server.listen(port,'127.0.0.1');await once(app.server,'listening');
   const response=await new Promise((resolve,reject)=>{
     const req=request(origin+'/api/auth/setup',{ca:cert,method:'POST',headers:{Origin:origin,'Content-Type':'application/json'}},res=>{

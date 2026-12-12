@@ -393,19 +393,11 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
 }
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
-  process.umask(0o077);
-  const host=process.env.SHOPX_BIND||'127.0.0.1';
-  const port=Number(process.env.SHOPX_PORT||8787);
-  if(!Number.isInteger(port)||port<1024||port>65535) throw Error('SHOPX_PORT must be 1024–65535.');
-  const key=process.env.SHOPX_TLS_KEY, cert=process.env.SHOPX_TLS_CERT;
-  if(!!key!==!!cert) throw Error('Set both SHOPX_TLS_KEY and SHOPX_TLS_CERT.');
-  const tls=key&&cert?{key:readFileSync(key),cert:readFileSync(cert),minVersion:'TLSv1.2'}:null;
-  if(!loopback(host)&&(!tls||!process.env.SHOPX_ORIGIN)) throw Error('Wi-Fi access requires trusted TLS files and an explicit SHOPX_ORIGIN.');
-  const origin=process.env.SHOPX_ORIGIN||(tls?'https':'http')+'://127.0.0.1:'+port;
-  if(Number(new URL(origin).port||(tls?443:80))!==port) throw Error('The configured origin must use SHOPX_PORT.');
-  const team=createTeam({directory:resolve(process.env.SHOPX_DATA||'.shopx-team'),origin,tls});
-  team.server.listen(port,host,()=>{
-    console.log('ShopX TRP Team Edition: '+origin+'/');
-    if(!team.initialized()) console.log('One-time owner setup code (keep private): '+team.setupCode);
-  });
+  try {
+    const {launch}=await import('./launch.mjs');
+    await launch(createTeam);
+  } catch(error) {
+    console.error('ShopX Team: '+error.message);
+    process.exitCode=1;
+  }
 }

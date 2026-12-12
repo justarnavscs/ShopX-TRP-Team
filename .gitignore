@@ -12,3 +12,7 @@ rust-core/target/
 node_modules/
 playwright-report/
 test-results/
+
+*.pem
+*.sqlite-journal
+.migration-pending
