@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
-import {METHODS,PERMISSIONS,accountKeys,money,today,id,initializeMoneyCore,moneyEngine,requireThat,blank,priced,outstanding,billStatus,stockState,balances,dateOffset,validateBackup,validDate,toCount,cashMovement} from './core.mjs';
+import {METHODS,PERMISSIONS,accountKeys,money,today,id,initializeMoneyCore,moneyEngine,requireThat,blank,priced,outstanding,billStatus,stockState,balances,dateOffset,validateBackup,validDate,toCount,toCents,cashMovement} from './core.mjs';
 import {localRequest,pickCompany,newCompany,importCompany} from './local.mjs';
 import {shared,teamRequest,teamAuth} from './team-client.mjs';
 import {TEAM_PERMISSION_LABELS} from './team-roles.mjs';
 import {upiQrData} from './upi.mjs';
 import {counterView} from './counter-ui.mjs';
 import {matchCode,validProductPhoto,productThumbnail} from './counter.mjs';
-import {amountDue,aging,report} from './erp.mjs';
+import {amountDue,aging,report,migrate} from './erp.mjs';
+import {valid as validateWorkspace} from './operations.mjs';
 import {drive,loadIdentity,connectDrive,disconnectDrive,driveConnected,driveClientIdKey,validClientId,sealBackup,unsealBackup} from './drive.mjs';
 import {ledgerIndex,ledgerName,centreName} from './books.mjs';
 import {booksUi} from './books-ui.mjs';
@@ -36,7 +37,7 @@ const icon = key => '<svg aria-hidden="true" width="18" height="18" viewBox="0 0
 const links = [
   ['Books',[['overview','Overview','overview'],['vouchers','Vouchers','orders'],['chart','Chart of accounts','accounts'],['ledger','Ledger explorer','accounts'],['reports','Reports','trend']]],
   ['Trade',[['pos','Point of sale','pos'],['orders','Orders','orders'],['purchases','Purchases','inventory'],['inventory','Inventory','inventory'],['parties','Parties','accounts']]],
-  ['Controls',[['accounting','Accounting','accounts'],['bank','Bank feed','bank'],['planning','Planning','trend'],['close','Close review','check']]],
+  ['Controls',[...(shared?[['inventory-books','Inventory accounting','inventory']]:[]),['accounting','Accounting','accounts'],['bank','Bank feed','bank'],['planning','Planning','trend'],['close','Close review','check']]],
   ['Workspace',[...(shared?[['alerts','Alerts','alert']]:[]),['verify','Verification','check'],['whatsapp','WhatsApp','chat'],['settings','Settings','settings']]]
 ];
 const names = Object.fromEntries(links.flatMap(([,rows])=>rows.map(([key,name])=>[key,name])).concat([['privacy','Privacy policy'],['about','About ShopX']]));
@@ -109,12 +110,13 @@ state = {...blank(),members:[]};
 function allowed(route,workspace=state) {
   if (['privacy','about','role-exit'].includes(route)) return true;
   if (!access) return false;
+  if (route==='inventory-books') return shared&&access.owner===true&&!role;
   if (!role) return access.owner || access.permissions.includes(names[route]);
   return route !== 'settings' && workspace.roles.find(r=>r.id===role)?.permissions.includes(names[route]);
 }
 const matchingRole = () => state.roles.find(r=>r.id===role);
 const teamCan=flag=>!shared||!!(access?.owner||access?.flags?.includes(flag));
-let teamRoles=[];
+let teamRoles=[], pendingCatalogue=null;
 const permitted = route => requireThat(allowed(route),'This action is unavailable for your role.');
 const request=shared?teamRequest:localRequest;
 const openTeamAuth=shared?teamAuth($,esc,refresh):null;
@@ -130,7 +132,7 @@ async function refresh() {
     render();
   } catch (error) {
     if (shared&&error.status===401) {
-      access=null; state={...blank(),members:[]}; clearCart(); pendingWrite=null; pendingBackup=null; closeDialog();
+      access=null; state={...blank(),members:[]}; clearCart(); pendingWrite=null; pendingBackup=null; pendingCatalogue=null; closeDialog();
       $('content').replaceChildren();
       teamLoginNeeded=true; storageError='';
       render();
@@ -401,12 +403,13 @@ function inventoryRows() {
 function inventory() {
   const active=state.products.filter(p=>!p.archived);
   const showValue=teamCan('stock');
-  return title('Inventory','Track products, quantities and reorder points.',teamCan('products')?button('Add product','new-product',{kind:'primary',icon:'plus'}):'')+
+  return title('Inventory','Track products, quantities and reorder points.',teamCan('products')?actions([button('Add product','new-product',{kind:'primary',icon:'plus'}),
+      ...(shared?[button('Import new products','catalogue-import')]:[])]):'')+
     '<div class="metric-grid">'+metric('Active products',qty(active.length),'Unique SKUs','inventory')+metric('Units in stock',qty(sum(active,p=>p.stock)),'Available for sale','pos')+
     (showValue?metric('Stock value',money(sum(state.products,p=>p.value)),'Moving weighted-average cost','accounts'):'')+
     metric('At reorder point',qty(active.filter(p=>p.stock<=p.reorder).length),'Includes out-of-stock items','alert','gold')+'</div>'+
     panel(panelHead('Products','',showValue?button('Export CSV','csv-inventory',{kind:'flat',icon:'download'}):'')+toolbar(searchBox('products','Search products or SKU')+viewSelect('products','Stock status',[['All stock',''],['At reorder point','low'],['In stock','In stock'],['Out of stock','Out of stock'],['Archived','Archived']]))+'<div id="filtered">'+inventoryRows()+'</div>')+
-    (showValue?panel(panelHead('Stock movements','Most recent 25 movements')+table(['Date','SKU','Movement','Reference','~Units','~Cost change'],
+    (showValue?panel(panelHead('Stock movements','Most recent 25 movements',allowed('inventory-books')?link('Review valuation','inventory-books'):'')+table(['Date','SKU','Movement','Reference','~Units','~Cost change'],
       state.stockLog.slice(0,25).map(x=>cell(formatted(x.date))+cell(esc(x.sku))+cell(esc(x.type))+cell(esc(x.ref))+numeric(qty(x.quantity))+numeric(money(x.value))))):'');
 }
 function alerts() {
@@ -467,7 +470,7 @@ function accounting() {
     panel(panelHead('Reporting period',periodLabel)+periodFilters())+'<div class="layout-gap metric-grid">'+metric('Net sales',money(sales),'Selected period · excludes tax','trend')+metric('Gross profit',money(sales-cogs),'Selected period · excludes expenses','accounts')+
     metric('Operating result',money(report(state,reportPeriod.from,reportPeriod.through||today()).profit),'Selected period · after recorded expenses','pos')+
     metric('Receivables',money(net(runningBalance,'Accounts receivable')),'Balance through the selected end date','accounts','gold')+'</div>'+
-    panel(panelHead('Receipts','Status reflects the latest payment activity.',button('Export receipts','csv-receipts',{kind:'flat',icon:'download'}))+
+    panel(panelHead('Receipts','Status reflects the latest payment activity.',actions([shared&&access?.owner&&!role?button('Sales transfer','sales-open'):'',button('Export receipts','csv-receipts',{kind:'flat',icon:'download'})]))+
       toolbar(searchBox('receipts','Search receipt, customer or code')+viewSelect('receipts','Receipt status',[['All receipts',''],['Balance due','due'],['Paid','Paid'],['Unpaid','Unpaid'],['Part paid','Part paid'],['Voided','Voided']]))+
       '<div id="filtered">'+receiptRows()+'</div>')+
     panel(panelHead('Cash counts','Variance between the drawer count and the expected amount.')+cashCounts())+
@@ -519,8 +522,10 @@ function settings() {
       (shared?
         notice('Download a plain JSON backup and keep it protected. An existing backup can only be loaded before entering shared-company records.')+
         '<div class="layout-gap">'+button('Download backup','backup',{icon:'download'})+'</div>'+
-        (state.rev===0?'<div class="layout-gap">'+form('restore',field('Load the company from a ShopX backup',input('backup',{type:'file',required:true,extra:'accept=".json,application/json"'}),
-          'Choose an exported ShopX JSON file. This replaces the empty shared company.'),'Review backup')+'</div>':'')
+        '<div class="layout-gap">'+panelHead('Import backup','Restore an exported ShopX company JSON.')+
+        (state.rev===0?form('restore',field('ShopX backup file',input('backup',{type:'file',required:true,extra:'accept=".json,application/json"'}),
+          'This replaces only the empty shared company.'),'Review backup'):
+          notice('This company already has saved changes. To restore without overwriting it, run a new ShopX server with a separate data folder and import there.'))+'</div>'
         :
       notice('Download a local copy or encrypt a backup before sending it to Google Drive.')+
       '<div class="layout-gap">'+actions([button('Download backup','backup',{icon:'download'}),button('Google Drive backups','drive-open'),
@@ -627,6 +632,16 @@ dialog.addEventListener('click',e=>{
   if (e.target.closest('.command-list [data-action="ledger-open"]')) closeDialog();
 });
 
+function catalogueUploadDialog() {
+  permitted('inventory');
+  requireThat(shared&&teamCan('products'),'Product importing is restricted for this role.');
+  pendingCatalogue=null;
+  openDialog('Import new products',
+    notice('Use the CSV template and replace its example row. Importing only adds new products with zero stock; it never edits existing products.')+
+    '<div class="layout-gap"><a class="button" href="./api/team/catalogue/template" download="shopx-new-products-template.csv">Download CSV template</a></div>'+
+    '<div class="layout-gap">'+form('catalogue-preview',field('New products CSV',
+      input('productFile',{type:'file',required:true,extra:'accept=".csv,text/csv"'}),'UTF-8 CSV. Up to 300 products and 200 KB.'),'Preview CSV')+'</div>');
+}
 function canAddProduct(){
   return shared?teamCan('products')&&(allowed('pos')||allowed('inventory')):allowed('inventory');
 }
@@ -666,6 +681,7 @@ function receiptDetails(bill) {
   requireThat(view,'Receipt details are unavailable in this role preview.');
   const manage=allowed('accounting');
   const details='<dl class="details-list"><div><dt>Receipt date</dt><dd>'+formatted(bill.date)+'</dd></div><div><dt>Customer</dt><dd>'+esc(bill.customer)+'</dd></div>'+
+    (bill.saleTransferRef?'<div><dt>Original sale reference</dt><dd>'+esc(bill.saleTransferRef)+'</dd></div>':'')+
     (bill.orderId?'<div><dt>Order</dt><dd>'+esc(bill.orderId)+'</dd></div>':'')+
     (bill.due?'<div><dt>Payment due</dt><dd>'+formatted(bill.due)+'</dd></div>':'')+
     (bill.party?.gstin?'<div><dt>Customer GSTIN</dt><dd>'+esc(bill.party.gstin)+'</dd></div>':'')+
@@ -822,7 +838,61 @@ async function showUpiQr(payload){
       '<label class="checkbox"><input name="upiConfirmed" type="checkbox" required> I verified the exact payment in the merchant account.</label>','Confirm and issue receipt')+
     '</div>');
 }
+// Transfer records live only for the lifetime of the corresponding dialog/form.
+const saleFiles=new WeakMap(),saleReviews=new WeakMap();
+function requireSaleOwner(){
+  requireThat(shared&&access?.owner&&!role,'Only the Team owner can transfer sales.');
+  requireThat(!working&&!pendingWrite,'Finish the pending change before transferring sales.');
+}
+async function transferDialog(){
+  requireSaleOwner();
+  const {files,skipped,date,template}=await teamRequest('./api/team/sales-transfer');
+  requireSaleOwner();
+  const count=files.reduce((n,file)=>n+file.bills,0);
+  openDialog('Sales transfer','<div class="stack" data-sale-files>'+
+    notice('Only '+esc(date)+' (India), regardless of the report filter. Transfer fully paid walk-in sales by Cash, Card or Bank transfer. No UPI, discounts, orders, credit, returns or voids.')+
+    panelHead('Export item lines',count+' eligible receipts · '+skipped+' excluded today. This file is not a backup.')+
+    actions(files.map((file,i)=>button('Download sales '+(i+1)+' · '+file.bills+' bills','sales-download',{id:String(i),icon:'download'})))+
+    panelHead('Import paid sales','Use your source’s unique bill reference on each item row. Repeat the full tax-inclusive bill total for that reference. Use current unit prices before tax.')+
+    button('Download blank template','sales-download',{id:'template',kind:'flat'})+
+    form('sales-preview',field('Sales transfer CSV',input('transfer',{type:'file',required:true,extra:'accept=".csv,text/csv"'}),
+      'Up to 50 bills, 250 lines, 64 KiB. Not the receipts report. A preview changes nothing.'),'Preview sales')+'</div>');
+  saleFiles.set(dialog.querySelector('[data-sale-files]'),{files,date,template});
+}
+async function previewSales({transfer},element){
+  requireSaleOwner();
+  requireThat(transfer?.size&&transfer.size<=65536,'Choose a nonempty CSV up to 64 KiB.');
+  const csv=await transfer.text();
+  const result=await teamRequest('./api/team/sales-transfer/preview',JSON.stringify({csv}));
+  if(!element.isConnected||!dialog.open)return;
+  const {date,added,existing,total,proof,rev,expires}=result;
+  const rows=added.flatMap(b=>b.items.map(i=>cell(esc(b.ref))+cell(esc(b.method))+cell(esc(i.sku))+numeric(i.quantity)+numeric(money(i.price))+numeric((i.tax/100)+'%')+numeric(money(b.total))));
+  openDialog('Review sales transfer','<div class="stack">'+notice(esc(date)+' · '+added.length+(added.length===1?' new bill':' new bills')+' · '+existing.length+' already recorded. Nothing has been posted yet.')+
+    (existing.length?'<details><summary>Already recorded</summary>'+table(['Reference','Receipt'],existing.map(b=>cell(esc(b.ref))+cell(esc(b.id))))+'</details>':'')+
+    (added.length?table(['Reference','Method','SKU','~Units','~Price','~Tax','~Bill total'],rows)+totalRow('New sales including tax',total,true)+
+      notice('Posting reduces stock and records sales and payments in the books. ShopX does not send, collect or verify money. Review expires in 10 minutes.')+
+      form('sales-confirm','<label class="checkbox"><input type="checkbox" name="paid" required> I verified these payments were received and the new sales are not already in ShopX.</label>','Post paid sales'):
+      button('Done','close'))+'</div>');
+  if(added.length)saleReviews.set(dialog.querySelector('[data-form="sales-confirm"]'),{csv,rev,proof,expires});
+}
+async function confirmSales({paid},element){
+  requireSaleOwner();
+  const review=saleReviews.get(element);
+  requireThat(review&&paid==='on','Preview the file and verify receipt of payment.');
+  working=true;
+  try{
+    const result=await teamRequest('./api/team/sales-transfer/confirm',JSON.stringify({...review,paid:true}));
+    await refresh();
+    return result.added.length+(result.added.length===1?' bill':' bills')+' posted · '+result.existing.length+' already recorded.';
+  }catch(error){
+    if(error.status===401)await refresh();
+    if(!error.status||error.status>=500)throw new Error('Result uncertain. Preview the same file again with unchanged references before retrying.');
+    throw error;
+  }finally{working=false;}
+}
 const formHandlers = {
+  'sales-preview':previewSales,
+  'sales-confirm':confirmSales,
   ...expert.forms,
   async 'team-invite'(data) {
     const result=await teamRequest('./api/team/invite',JSON.stringify({email:data.email,role:data.role}));
@@ -937,6 +1007,33 @@ const formHandlers = {
     const result=await update('accounting','cash-count',data);
     return 'Cash count saved. Variance '+money(result.variance)+'.';
   },
+  async 'catalogue-preview'({productFile},element){
+    permitted('inventory');
+    requireThat(shared&&teamCan('products'),'Product importing is restricted for this role.');
+    requireThat(productFile?.size>0&&productFile.size<=200_000,'Choose a nonempty UTF-8 CSV file under 200 KB.');
+    let csv;
+    try{csv=new TextDecoder('utf-8',{fatal:true}).decode(await productFile.arrayBuffer());}
+    catch{throw new Error('Save the spreadsheet as a UTF-8 CSV and try again.');}
+    const review=await teamRequest('./api/team/catalogue/preview',JSON.stringify({csv}));
+    if(!element.isConnected)return;
+    if(review.errorCount){
+      openDialog('Fix the CSV',
+        notice('No products were added. Fix '+qty(review.errorCount)+' '+(review.errorCount===1?'error':'errors')+' and preview again.')+
+        table(['CSV line','What to fix'],review.errors.map(e=>cell(esc(e.line))+cell(esc(e.reason))))+
+        '<div class="layout-gap">'+button('Choose corrected CSV','catalogue-import',{kind:'primary'})+'</div>');
+      return;
+    }
+    pendingCatalogue={csv,revision:review.revision,confirmation:review.confirmation,key:id()};
+    openDialog('Review new products',
+      notice(qty(review.total)+' new '+(review.total===1?'product':'products')+' will start at zero stock. Nothing has been saved yet.')+
+      (review.total>review.rows.length?'<p class="subtle">Showing the first '+qty(review.rows.length)+' validated products.</p>':'')+
+      table(['CSV line','SKU','Product','Barcode','Category','~Unit price','~Tax','~Reorder'],
+        review.rows.map(({line,product:p})=>cell(esc(line))+cell(esc(p.sku))+cell(esc(p.name))+
+        cell(esc(p.barcode||'—'))+cell(esc(p.category||'—'))+numeric(money(toCents(p.price)))+
+        numeric(esc(p.tax)+'%')+numeric(esc(p.reorder))))+
+      errorBox+'<div class="layout-gap">'+actions([button('Confirm import','catalogue-import-confirm',{kind:'primary'}),
+        button('Choose a different CSV','catalogue-import')])+'</div>');
+  },
   async 'bank-import'(data) {
     requireThat(data.statement?.size>0&&data.statement.size<=300_000,'Choose a nonempty CSV under 300 KB.');
     const text=await data.statement.text();
@@ -1005,11 +1102,14 @@ const formHandlers = {
     permitted('settings');
     requireThat(data.backup?.size>0&&data.backup.size<=20_000_000,'Choose a nonempty ShopX JSON backup under 20 MB.');
     let imported;
-    try { imported=validateBackup(JSON.parse(await data.backup.text())); }
-    catch { throw new Error('This file is not a valid ShopX backup. The workspace was preserved.'); }
+    try {
+      imported=validateBackup(JSON.parse(await data.backup.text()));
+      if(shared)imported=validateWorkspace(migrate(imported));
+    } catch { throw new Error('This file is not a valid ShopX backup. The workspace was preserved.'); }
     requireThat(!imported.demo,'Choose a backup from a live store.');
     openDialog(shared?'Load company backup':'Confirm workspace import',
-      notice(esc(imported.store.name)+' · '+qty(imported.products.length)+' products · '+qty(imported.invoices.length)+' receipts. '+(shared?'This replaces the empty team company.':'This opens as a new company.'))+
+      notice(esc(imported.store.name)+' · '+qty(imported.products.length)+' products · '+qty(imported.invoices.length)+' receipts'+
+        (shared?' · '+qty(imported.journal.length)+' journal entries. Staff accounts and UPI settings aren’t part of this backup. This replaces the empty team company.':'. This opens as a new company.'))+
       '<p class="notice error" data-error role="alert"></p><div class="layout-gap">'+button('Import this backup','restore-confirm',{kind:'primary'})+'</div>');
     pendingBackup=imported;
   }
@@ -1141,7 +1241,31 @@ document.addEventListener('keydown',e=>{
   }
 });
 const uiActions = {
+  'sales-open':transferDialog,
+  'sales-download'(index){
+    requireSaleOwner();
+    const {files,date,template}=saleFiles.get(dialog.querySelector('[data-sale-files]'));
+    const blank=index==='template';
+    download('shopx-paid-sales-'+date+'-'+(blank?'template':Number(index)+1)+'.csv',blank?template:files[index].csv,'text/csv;charset=utf-8');
+  },
   ...expert.triggers,
+  'catalogue-import':catalogueUploadDialog,
+  async 'catalogue-import-confirm'(){
+    permitted('inventory');
+    requireThat(shared&&teamCan('products')&&pendingCatalogue,'Preview the CSV again before confirming.');
+    requireThat(!working&&!pendingWrite,'Finish the other pending save before importing.');
+    const batch=pendingCatalogue;
+    working=true;
+    try {
+      const result=await teamRequest('./api/team/catalogue/import',JSON.stringify(batch));
+      state=result.workspace; access=result.access; storageError=''; pendingCatalogue=null;
+      return qty(result.result.added)+' new '+(result.result.added===1?'product imported.':'products imported.');
+    }catch(error){
+      if(error.status===401)await refresh();
+      if(!error.status||error.status>=500)throw new Error('The import could not be confirmed. Retry this same confirmation before choosing another file.');
+      throw error;
+    }finally{working=false;}
+  },
   async 'team-upi-profile'(){
     permitted('settings');
     const {vpa}=await teamRequest('./api/team/upi-profile');
@@ -1221,7 +1345,7 @@ const uiActions = {
   },
   async 'team-signout'(){
     await teamRequest('./api/auth/logout','{}');
-    clearCart(); pendingWrite=null; pendingBackup=null; access=null; teamLoginNeeded=true;
+    clearCart(); pendingWrite=null; pendingBackup=null; pendingCatalogue=null; access=null; teamLoginNeeded=true;
     closeDialog(); $('content').replaceChildren();
     location.replace(location.pathname);
   },
@@ -1348,10 +1472,13 @@ const uiActions = {
     csv('shopx-receipts.csv',[['receipt','date','customer','status','subtotal INR','tax INR','total INR','balance INR'],
       ...receiptsForReport().map(b=>[b.id,b.date,b.customer,billStatus(b),b.net/100,b.tax/100,b.total/100,b.voided?'':outstanding(b)/100])]);
   },
-  backup() {
+  async backup() {
     permitted('settings');
     requireThat(!storageError,'The current workspace cannot be read for export.');
-    download('shopx-backup-'+today()+'.json',JSON.stringify(state,null,2),'application/json');
+    const current=shared?(await request('./api/workspace')).workspace:state;
+    const snapshot={...current};
+    delete snapshot.teamUpiEnabled;
+    download('shopx-backup-'+today()+'.json',JSON.stringify(snapshot,null,2),'application/json');
   },
   'legacy-backup'() {
     permitted('settings');

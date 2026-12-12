@@ -12,7 +12,9 @@ import {TEAM_TEMPLATES,cleanTeamPermissions,teamModules} from '../dist/team-role
 import {migrate} from '../dist/erp.mjs';
 import {valid,apply} from '../dist/operations.mjs';
 import {AppError,candidates,commandReply,publicCheck} from '../dist/domain.mjs';
+import {createSalesTransfer,exportSales,saleReferences} from './sales-transfer.mjs';
 import {setupUpi} from './upi.mjs';
+import {setupCatalogueImport} from './catalogue-import.mjs';
 
 const assets=fileURLToPath(new URL('../dist/',import.meta.url));
 const loopback=host=>host==='127.0.0.1'||host==='localhost';
@@ -57,6 +59,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
   const roleRow=role=>get('SELECT * FROM team_roles WHERE id=?',typeof role==='string'?role:'');
   const assignRole=(id,role)=>run('INSERT INTO staff_roles VALUES (?,?) ON CONFLICT(user) DO UPDATE SET role=excluded.role',id,role);
   const selectedRole=(id)=>get('SELECT role FROM staff_roles WHERE user=?',id)?.role||'counter';
+  const salesTransfer=createSalesTransfer();
   const upi=setupUpi(db,{get,run});
   const inTx=fn=>{db.exec('BEGIN IMMEDIATE');try{const out=fn();db.exec('COMMIT');return out;}catch(e){db.exec('ROLLBACK');throw e;}};
   const initialized=()=>!!get("SELECT 1 FROM users WHERE role='owner'");
@@ -154,6 +157,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
     if(!permission||!a.flags.includes(permission))bad(403,'This action is unavailable for your role.');
     if(type==='product'&&!a.flags.includes('stock')&&!payload.id&&Number(payload.stock||0)!==0)bad(403,'Only staff with stock access can enter opening stock.');
   };
+  const catalogue=setupCatalogueImport({allow,accessOf,read,save,valid,inTx,get,run,snapshot});
   const headers={
     'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
     'Cross-Origin-Resource-Policy':'same-origin','X-Frame-Options':'DENY','X-Robots-Tag':'noindex, nofollow',
@@ -241,6 +245,12 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       const user=userOf(req);
       if(!user) bad(401,'Sign in to your ShopX team.');
       if(method==='GET'&&p==='/api/workspace') return json(res,200,snapshot(read(),user));
+      if(method==='GET'&&p==='/api/team/catalogue/template') {
+        const csv=catalogue.template(user);
+        res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="shopx-new-products-template.csv"'}).end(csv);
+        return;
+      }
+      if(method==='GET'&&p==='/api/team/sales-transfer'){mustOwner(user);return json(res,200,exportSales(read()));}
       if(method==='GET'&&p==='/api/team/upi-profile'){mustOwner(user);return json(res,200,upi.profile());}
       if(method==='GET'&&p==='/api/team/staff'){
         mustOwner(user); const now=Date.now();
@@ -249,9 +259,23 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
           invites:all("SELECT i.email,i.expires,COALESCE(r.role,'counter') AS role FROM invites i LEFT JOIN invite_roles r ON r.email=i.email WHERE i.expires>? ORDER BY i.email",now)});
       }
       if(method!=='POST') bad(404,'Not found.');
-      if(p==='/api/team/import')mustOwner(user);
+      if(p==='/api/team/import'||p.startsWith('/api/team/sales-transfer/'))mustOwner(user);
       const [v,raw]=await body(req,p==='/api/team/import'?20_100_000:1_000_000);
       if(!userOf(req)) bad(401,'Sign in to your ShopX team.');
+      if(p==='/api/team/sales-transfer/preview'){
+        return json(res,200,salesTransfer(read(),user,accessOf(user),v,false));
+      }
+      if(p==='/api/team/sales-transfer/confirm'){
+        const result=inTx(()=>{
+          const s=read(),out=salesTransfer(s,user,accessOf(user),v,true);
+          if(out.added.length){
+            s.rev++;valid(s);save(s);
+            for(const bill of out.added)run('INSERT INTO receipts VALUES (?,?)',bill.id,user.id);
+          }
+          return out;
+        });
+        return json(res,200,result);
+      }
       if(p==='/api/team/alert-settings'){
         mustOwner(user);
         let maximum,opening;try{maximum=toCents(v.maximum);opening=toCents(v.opening);}catch{bad(400,'Enter nonnegative rupee amounts with up to two decimal places.');}
@@ -320,6 +344,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
         if(current.rev!==0||get('SELECT 1 FROM receipts LIMIT 1')) bad(409,'Restore a backup only before entering any shared-company records.');
         const next=valid(migrate(structuredClone(v.workspace)));
         if(next.demo||next.invoices.some(b=>b.demo)) bad(422,'Choose a backup from a real company.');
+        saleReferences(next);
         next.rev=current.rev+1;next.members=[];save(next);return json(res,200,snapshot(next,user));
       }
       if(p==='/api/query'){
@@ -330,6 +355,8 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
         if(v.query==='whatsapp')return json(res,200,{result:commandReply(s,access,v.command)});
         bad(404,'Unknown workspace query.');
       }
+      if(p==='/api/team/catalogue/preview')return json(res,200,catalogue.preview(user,v));
+      if(p==='/api/team/catalogue/import')return json(res,200,catalogue.commit(user,v));
       if(p==='/api/commands'){
         if(typeof v.type!=='string'||!v.payload||typeof v.payload!=='object'||Array.isArray(v.payload)||!Number.isSafeInteger(v.rev)||v.rev<0||typeof v.key!=='string'||!/^[a-f0-9]{24}$/.test(v.key)) bad(400,'Invalid command.');
         allow(user,v.type,v.payload);

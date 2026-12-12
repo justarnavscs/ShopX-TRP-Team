@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 import {today,money,toCents,validDate,requireThat} from './core.mjs';
-import {groups,ledgerIndex,ledgerName,groupPath,centreName,bookReport,budgetResults,ledgerReport,cashFlow,
+import {groups,ledgerIndex,ledgerName,groupPath,centreName,bookReport,budgetResults,ledgerReport,inventoryAccounting,cashFlow,
   verifyBooks,voucherTypeOptions,voucherAccounts,VOUCHER_TYPES} from './books.mjs';
 
 export function booksUi(ui) {
@@ -36,6 +36,32 @@ export function booksUi(ui) {
       reg('Account groups',groupsBy.map(g=>cell(escape(g.name))+cell(escape(g.parent?groupPath(s,g.parent):'Root'))+cell(escape(g.kind))),['Group','Parent','Class'])+
       panel(heading('Cost centres','Tag voucher lines and track actual amounts by centre.',button('New cost centre','new-centre'))+
         table(['Name','Reference'],s.costCentres.map(c=>cell(escape(c.name))+cell(escape(c.id))),'Create a centre to track a team, branch, or project.'));
+  }
+  function inventoryAccountingPage() {
+    permit('inventory-books');
+    const header=title('Inventory accounting','Current stock at cost compared with all posted Inventory entries.',
+      link('Manage inventory','inventory'));
+    let report;
+    try { report=inventoryAccounting(S()); }
+    catch { return header+panel(notice('Cannot compare stock and ledger values safely. Check costs and posted amounts in the source records.')); }
+    const {items,register,closing,variance,low,lastDate,recent}=report;
+    const products=items.map(p=>cell('<strong>'+escape(p.name)+'</strong><div class="subtle">'+escape(p.sku)+'</div>')+
+      numeric(qty(p.stock))+numeric(qty(p.reorder))+cell(pill(p.status,p.low?'warn':'neutral'))+
+      numeric(p.average===null?'—':value(p.average))+numeric(value(p.value)));
+    const rows=recent.map(r=>cell(formatted(r.date))+cell(button(r.ref||r.type,'source-entry',{id:r.id,kind:'flat'}))+
+      cell(escape(r.type))+numeric(r.debit?value(r.debit):'—')+numeric(r.credit?value(r.credit):'—')+numeric(balance(r.balance)));
+    const summary=(label,amount)=>'<div>'+label+'<strong>'+amount+'</strong></div>';
+    return header+panel(heading('Stock reconciliation',lastDate?'Latest Inventory posting: '+formatted(lastDate):'No Inventory postings yet.',
+      button('Open Inventory ledger','inventory-ledger'))+
+      '<div class="ledger-summary">'+summary('Stock at cost',value(register))+summary('Inventory ledger',balance(closing))+
+      summary('Ledger minus stock',(variance>0?'+':'')+value(variance))+summary('At reorder point',qty(low))+'</div>'+
+      (variance?'<p class="notice error">The ledger is '+(variance>0?'above':'below')+' stock by '+value(Math.abs(variance))+'. Review the source postings before making corrections.</p>':
+        notice('The recorded totals agree. This does not verify physical quantities or individual costs.')))+
+      panel(heading('Valuation by SKU','Active items at or below their reorder point appear first. Unit costs are rounded for display. Totals use the recorded moving-average stock value.',
+        link('Review low stock','inventory/low'))+
+        table(['Product / SKU','~On hand','~Reorder at','Status','~Avg. cost','~Stock value'],products,'No products in the register.'))+
+      panel(heading('Inventory postings','Latest 25 by posting date. Choose a reference to see its journal entry. Report filters do not apply here.')+
+        table(['Date','Reference','Posting','~Debit','~Credit','~Balance'],rows,'No posted changes to Inventory.'));
   }
   function ledgerPage() {
     const s=S(), id=ledgerIndex(s).some(a=>a.id===ledgerSelection.id)?ledgerSelection.id:'Cash';
@@ -272,6 +298,12 @@ export function booksUi(ui) {
     'prepare-discard'(id){permit('vouchers');dialog('Discard forecast voucher',notice('The forecast stops including this voucher. Its record remains in history.')+
       errorBox+button('Confirm discard','discard-plan-confirm',{id,kind:'danger'}));},
     async 'discard-plan-confirm'(id){await update('vouchers','discard-plan',{id});return 'Planning voucher discarded.';},
+    'inventory-ledger'(){
+      permit('inventory-books');permit('ledger');
+      const through=inventoryAccounting(S()).lastDate;
+      ledgerSelection={id:'Inventory',centre:'',from:'',through:through>today()?through:''};
+      location.hash='ledger';
+    },
     'ledger-open'(id){
       permit('ledger');ledgerSelection={id,centre:'',...period()};
       if(location.hash==='#ledger')render();else location.hash='ledger';
@@ -307,5 +339,5 @@ export function booksUi(ui) {
     ledgerSelection={id:'Cash',centre:'',from:'',through:''};
     scenario=''; forecastThrough=today();
   }
-  return {reset,pages:{chart:chartPage,ledger:ledgerPage,planning:planningPage,close:closePage,vouchers:voucherPage},forms,triggers,inputs,changes,removeLine};
+  return {reset,pages:{'inventory-books':inventoryAccountingPage,chart:chartPage,ledger:ledgerPage,planning:planningPage,close:closePage,vouchers:voucherPage},forms,triggers,inputs,changes,removeLine};
 }

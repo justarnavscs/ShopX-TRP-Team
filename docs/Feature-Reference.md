@@ -13,6 +13,8 @@ This edition runs one shared company on a privately operated server. It uses the
 | Counter lead template | Cashier flow, read inventory and see low-stock and high-cash alerts | Edit inventory or view financial books |
 | Custom role | Any combination of six explicitly listed capabilities: POS, inventory view, product edits, stock movement, low-stock alert, high-cash alert | Owner-only actions are never assignable; staff do not create new companies |
 
+Bulk [product CSV import](Bulk-Product-Import.md) adds new items after preview and is available to staff who can edit products. Imports start at zero stock. [Sales transfer](Sales-Transfer.md) is owner-only, creates current-day paid walk-in receipts under the listed constraints, and does not move money. Reporting CSV files are separate.
+
 Only the owner can create custom roles, invite someone, change their role or revoke them. Each invitation expires after 24 hours. A signed-in person loses server access when the owner revokes it; changed permissions are checked on the next request. A staff role is not a clone of the owner's account.
 
 ## Checkout and stock
@@ -39,6 +41,7 @@ Amounts are integer paise, not floating-point currency. For a basket-wide discou
 | Vouchers | Post balanced vouchers, define types, and create linked reversals |
 | Chart of accounts / Ledger explorer | Manage groups and ledgers, review postings and trace source entries |
 | Accounting | Reconcile drawer cash, record expenses, collect customer payments and review sales, voids and returns |
+| Inventory accounting | Owner-only tie-out of exact stock values to the posted Inventory ledger, with signed variance, latest entries and drill-down |
 | Bank feed | Preview CSV statements, skip duplicates and match posted non-cash payments. Not a live bank connection |
 | Reports / Planning / Close review | View trial balance and key financial statements, aging, budgets, scenarios, cost-centre activity and period-close checks |
 | Verification / WhatsApp desk | Verify a receipt in the currently signed-in company, or prepare a draft reply for manual sharing |

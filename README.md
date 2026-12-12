@@ -4,6 +4,7 @@ Self-hosted retail workspace for billing, stock, purchases and bookkeeping. One 
 
 - [Team Edition: install, invite staff, migrate and back up](docs/Team-Setup.md)
 - [Features and staff permissions](docs/Feature-Reference.md)
+- [Bulk inventory CSV](docs/Bulk-Product-Import.md) and [paid-sales transfer CSV](docs/Sales-Transfer.md)
 - [Production release checklist](docs/Release-Checklist.md)
 - [Full user guide for the account-free version](docs/User-Guide-Account-Free.md)
 

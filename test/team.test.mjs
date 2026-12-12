@@ -196,3 +196,104 @@ test('two terminals cannot sell the same last unit',async t=>{
   assert.equal(end.invoices.length,1);
   assert.equal(end.invoices[0].total,1500);
 });
+
+test('paid sales transfers: owner review, exact prices, atomic posting, overlap, replays and round-trip',async t=>{
+  const {today}=await import('../dist/core.mjs');
+  const f=await fixture(t), {owner}=f;
+  await f.setup();
+  const endpoint='/api/team/sales-transfer',date=today();
+  const staff=f.browser(),email='sales@example.test';
+  assert.equal((await staff('/api/auth/join',{email,password:pass,code:await f.invite(email)})).status,200);
+  const state=async()=> (await owner('/api/workspace')).body.workspace;
+  const command=async(type,payload)=>owner('/api/commands',{type,key:key(),rev:(await state()).rev,payload});
+  const product=async sku=>(await command('product',{sku,name:sku,price:'20.50',tax:'5',reorder:'1',stock:'5',cost:'10'})).body.result;
+  const tea=await product('TEA');await product('ICE');
+  const {template}= (await owner(endpoint)).body;
+  const a='SHOP1-A,'+date+',Cash,TEA,2,20.50,5,64.58\r\nSHOP1-A,'+date+',Cash,ICE,1,20.50,5,64.58\r\n';
+  const b='SHOP1-B,'+date+',Card,ICE,1,20.50,5,21.53\r\n';
+  const preview=csv=>owner(endpoint+'/preview',{csv});
+  const confirm=input=>owner(endpoint+'/confirm',input);
+  async function reviewed(csv){
+    const {body,status}=await preview(csv);
+    assert.equal(status,200,JSON.stringify(body));
+    const {proof,rev,expires}=body;
+    return {paid:true,proof,rev,expires,csv};
+  }
+  const before=await state();
+  assert.equal((await f.outsider(endpoint)).status,401);
+  assert.equal((await staff(endpoint)).status,403);
+  assert.equal((await staff(endpoint+'/preview',{csv:template+a})).status,403);
+  for(const csv of ['receipt,date,customer,status,total INR\nSX-00001,2026-01-01,Name,Paid,10',template,template+a+a,
+      template+a.replace('TEA','MISSING'),template+a.replace(date,'2020-01-01'),template+a.replace('5,','6,'),
+      template+a.replace('Cash','UPI'),template+a.replace('20.50','20.00'),template+a.replace('2,20','-1,20'),
+      template+a.replaceAll('64.58','64.57'),template+a+b.replace('1,20','5,20').replace('21.53','107.63'),
+      template+b.replace('SHOP1-B','=A1'),template+b.repeat(251),template+'a'.repeat(65536),
+      template+Array.from({length:51},(_,i)=>b.replace('SHOP1-B','B'+i)).join('')]){
+    assert.equal((await preview(csv)).status,422,csv.slice(0,160));
+  }
+  const first=await reviewed(template+a), stale=await reviewed(template+a+b);
+  assert.deepEqual(await state(),before);
+  assert.equal((await staff(endpoint+'/confirm',first)).status,403);
+  assert.equal((await confirm({...first,paid:false})).status,409);
+  assert.equal((await confirm({...first,csv:template+b})).status,409);
+  assert.equal((await confirm({...first,expires:0})).status,409);
+  assert.deepEqual(await state(),before);
+  // Synthetic storage interruption on the second receipt, after the workspace was saved.
+  const database=new DatabaseSync(join(f.directory,'shopx.sqlite'));
+  try{
+    database.exec("CREATE TRIGGER fail_second BEFORE INSERT ON receipts WHEN NEW.id='SX-00002' BEGIN SELECT RAISE(ABORT,'fixture interrupted'); END");
+    assert.equal((await confirm(stale)).status,500);
+    assert.equal(database.prepare('SELECT COUNT(*) AS n FROM receipts').get().n,0);
+    assert.deepEqual(await state(),before);
+    database.exec('DROP TRIGGER fail_second');
+  }finally{database.close();}
+  const results=await Promise.all([confirm(first),confirm(first)]);
+  assert.deepEqual(results.map(r=>r.status),[200,200]);
+  assert.deepEqual(results.map(r=>r.body.added.length).sort(),[0,1]);
+  const one=await state();
+  assert.equal(one.rev,before.rev+1);
+  assert.equal(one.invoices[0].saleTransferRef,'SHOP1-A');
+  assert.equal(one.invoices[0].total,6458);
+  assert.equal(one.products.find(p=>p.id===tea).stock,3);
+  assert.equal(one.journal.length,before.journal.length+2);
+  assert.equal(one.audit[0].action,'Imported paid sale');
+  assert.equal((await confirm(stale)).status,409);
+  assert.equal((await preview(template+a.replaceAll('Cash','Card'))).status,409);
+  assert.deepEqual(await state(),one);
+  const overlap=await reviewed(template+a+b);
+  const committed=await confirm(overlap);
+  assert.equal(committed.body.existing.length,1);
+  assert.equal(committed.body.added.length,1);
+  assert.equal(committed.body.total,2153);
+  assert.equal((await command('sale',{cart:[{id:tea,quantity:1}],method:'Cash'})).status,200);
+  assert.equal((await command('sale',{cart:[{id:tea,quantity:1}],method:'On account'})).status,200);
+  await f.restart();
+  const after=await state();
+  const {files,skipped}= (await owner(endpoint)).body;
+  assert.equal(skipped,1);
+  assert.equal(files[0].bills,3);
+  assert.match(files[0].csv,/SXT-[A-F0-9]{32}/);
+  const replay=await confirm(await reviewed(files[0].csv));
+  assert.equal(replay.body.existing.length,3);
+  assert.equal(replay.body.added.length,0);
+  assert.deepEqual(await state(),after);
+  const second=await fixture(t);await second.setup();
+  const restored=await second.owner('/api/team/import',{workspace:before});
+  assert.equal(restored.status,200);
+  const transfer=await second.owner(endpoint+'/preview',{csv:files[0].csv});
+  assert.equal(transfer.status,200);
+  const {proof,expires,rev}=transfer.body;
+  const posted=await second.owner(endpoint+'/confirm',{csv:files[0].csv,paid:true,proof,expires,rev});
+  assert.equal(posted.status,200);
+  assert.equal(posted.body.total,6458+2153+2153);
+  assert.equal((await second.owner('/api/workspace')).body.workspace.invoices.length,3);
+  const imported=after.invoices.find(i=>i.saleTransferRef==='SHOP1-A');
+  assert.equal((await command('void',{id:imported.id,reason:'Returned external sale'})).status,200);
+  assert.equal((await preview(template+a)).status,409);
+  const third=await fixture(t);await third.setup();
+  const duplicate=structuredClone(after);
+  duplicate.invoices[0].saleTransferRef='SHOP1-A';
+  assert.equal((await third.owner('/api/team/import',{workspace:duplicate})).status,409);
+  assert.equal((await third.owner('/api/team/import',{workspace:after})).status,200);
+  assert.equal((await third.owner(endpoint+'/preview',{csv:template+a})).body.existing.length,1);
+});

@@ -42,8 +42,21 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   await edit.getByLabel('SKU',{exact:true}).fill('TEA');
   await edit.getByLabel('Unit price (₹)',{exact:true}).fill('100');
   await edit.getByLabel('Opening stock',{exact:true}).fill('4');
+  await edit.getByLabel('Opening unit cost (₹)',{exact:true}).fill('35.25');
   await edit.getByRole('button',{name:'Add product',exact:true}).click();
   await desktopPage.getByText('Test tea',{exact:true}).waitFor();
+  await desktopPage.getByRole('link',{name:'Review valuation',exact:true}).click();
+  await desktopPage.getByRole('heading',{name:'Stock reconciliation'}).waitFor();
+  assert.match(await desktopPage.locator('.ledger-summary').innerText(),/₹141\.00 Dr/);
+  await desktopPage.getByRole('button',{name:'TEA',exact:true}).click();
+  await desktopPage.getByRole('heading',{name:'Posting · TEA'}).waitFor();
+  await desktopPage.getByRole('button',{name:'Close dialog',exact:true}).click();
+  await desktopPage.setViewportSize({width:390,height:844});
+  assert.ok(await desktopPage.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await desktopPage.getByRole('button',{name:'Open Inventory ledger'}).click();
+  await desktopPage.getByRole('heading',{name:'Ledger explorer'}).waitFor();
+  assert.equal(await desktopPage.locator('form[data-form=ledger-filter] select[name=id]').inputValue(),'Inventory');
+  await desktopPage.setViewportSize({width:1280,height:840});
   await desktopPage.getByRole('link',{name:'Settings',exact:true}).click();
   await desktopPage.getByRole('button',{name:'Merchant UPI ID',exact:true}).click();
   await desktopPage.getByLabel('Company UPI ID').fill('shopx-fixture@bank');
@@ -58,6 +71,12 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   await mobilePage.getByLabel('Email',{exact:true}).fill('cashier@example.test');
   await mobilePage.getByLabel('Password',{exact:true}).fill(password);
   await mobilePage.getByRole('button',{name:'Join your ShopX team'}).click();
+  await mobilePage.getByRole('heading',{name:'Point of sale'}).waitFor();
+  assert.equal(await mobilePage.locator('a[href="#inventory-books"]').count(),0);
+  await mobilePage.goto(origin+'/#inventory-books');
+  await mobilePage.getByRole('heading',{name:'Module restricted'}).waitFor();
+  assert.equal(await mobilePage.locator('.ledger-summary').count(),0);
+  await mobilePage.goto(origin+'/#pos');
   await mobilePage.getByRole('heading',{name:'Point of sale'}).waitFor();
   await mobilePage.getByRole('button',{name:/Test tea/}).click();
   await mobilePage.getByRole('button',{name:'Issue receipt'}).click();
@@ -83,10 +102,85 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   await invite.getByText('Revoked',{exact:true}).waitFor();
   await mobilePage.reload();
   await mobilePage.getByRole('heading',{name:'Sign in to ShopX'}).waitFor();
+  await desktopPage.getByRole('button',{name:'Close dialog',exact:true}).click();
+  await desktopPage.getByRole('link',{name:'Accounting',exact:true}).click();
+  const sale=desktopPage.getByRole('dialog');
+  const transfer=desktopPage.getByRole('button',{name:'Sales transfer',exact:true});
+  await transfer.click();
+  const {template,date}=await (await owner.request.get(origin+'/api/team/sales-transfer')).json();
+  await sale.locator('input[type=file]').setInputFiles({name:'walk-ins.csv',mimeType:'text/csv',
+    buffer:Buffer.from(template+'COUNTER-B-1,'+date+',Cash,TEA,1,100,0,100')});
+  await sale.getByRole('button',{name:'Preview sales'}).click();
+  await sale.getByText(/1 new bill/).waitFor();
+  assert.equal((await (await owner.request.get(origin+'/api/workspace')).json()).workspace.products[0].stock,2);
+  await sale.getByRole('checkbox').check();
+  await sale.getByRole('button',{name:'Post paid sales'}).click();
+  await sale.waitFor({state:'hidden'});
+  assert.equal((await (await owner.request.get(origin+'/api/workspace')).json()).workspace.products[0].stock,1);
+  await transfer.click();
+  const download=desktopPage.waitForEvent('download');
+  await sale.getByRole('button',{name:/Download sales 1/}).click();
+  await sale.locator('input[type=file]').setInputFiles(await (await download).path());
+  await sale.getByRole('button',{name:'Preview sales'}).click();
+  await sale.getByText(/0 new bills .*2 already recorded/).waitFor();
+  assert.equal(await sale.getByRole('button',{name:'Post paid sales'}).count(),0);
   assert.deepEqual(errors,[]);
   }catch(error){
     // This run uses synthetic fixtures only. Keep failure summaries short.
     const headings=await Promise.all([desktopPage,mobilePage].map(async p=>(await p.locator('h1,h2,[role=alert]').allTextContents()).slice(0,8)));
     throw new Error(JSON.stringify({ui:headings,errors}),{cause:error});
   }
+});
+
+test('owner can export a company backup and recover it into a separate empty server',{timeout:45000},async t=>{
+  const roots=[],servers=[];
+  const browser=await chromium.launch({headless:true,...(process.env.SHOPX_TEST_CHROMIUM?{executablePath:process.env.SHOPX_TEST_CHROMIUM}:{})});
+  t.after(async()=>{
+    await browser.close();
+    await Promise.all(servers.map(server=>new Promise(r=>server.close(r))));
+    await Promise.all(roots.map(dir=>rm(dir,{recursive:true,force:true})));
+  });
+  async function setup(name,email){
+    const dir=await mkdtemp(join(tmpdir(),'shopx-backup-browser-'));roots.push(dir);
+    const picker=createServer().listen(0,'127.0.0.1');await once(picker,'listening');
+    const port=picker.address().port;await new Promise(r=>picker.close(r));
+    const origin='http://127.0.0.1:'+port;
+    const app=createTeam({origin,directory:dir});
+    app.server.listen(port,'127.0.0.1');await once(app.server,'listening');servers.push(app.server);
+    const c=await browser.newContext({acceptDownloads:true});const p=await c.newPage();
+    p.setDefaultTimeout(6500);
+    await p.goto(origin);
+    await p.getByLabel('Company name',{exact:true}).fill(name);
+    await p.getByLabel('Setup code',{exact:true}).fill(app.setupCode);
+    await p.getByLabel('Email',{exact:true}).fill(email);
+    await p.getByLabel('Password',{exact:true}).fill('backup browser fixture');
+    await p.getByRole('button',{name:'Set up your company'}).click();
+    await p.getByRole('link',{name:'Settings',exact:true}).waitFor();
+    assert.equal((await c.request.get(origin+'/api/workspace')).status(),200);
+    return {origin,c,p};
+  }
+  const old=await setup('Source Fixture','source@example.test');
+  const response=await old.c.request.post(old.origin+'/api/commands',{
+    headers:{Origin:old.origin},
+    data:{key:'d'.repeat(24),type:'product',rev:0,payload:{sku:'BACKUP',name:'Backup product',price:'10',tax:'0',stock:'8',cost:'5',reorder:'1'}}});
+  assert.equal(response.status(),200,await response.text());
+  await old.p.getByRole('link',{name:'Settings',exact:true}).click();
+  const [download]=await Promise.all([old.p.waitForEvent('download'),old.p.getByRole('button',{name:'Download backup',exact:true}).click()]);
+  assert.match(download.suggestedFilename(),/\.json$/);
+  const destination=await setup('Recovery Fixture','recovery@example.test');
+  await destination.p.getByRole('link',{name:'Settings',exact:true}).click();
+  await destination.p.locator('input[type=file][name=backup]').setInputFiles(await download.path());
+  await destination.p.getByRole('button',{name:'Review backup',exact:true}).click();
+  await destination.p.getByRole('dialog').waitFor({timeout:4000}).catch(async error=>{throw Error(await destination.p.locator('[data-error]').allTextContents(),{cause:error});});
+  assert.match(await destination.p.getByRole('dialog').innerText(),/Source Fixture · 1 products · 0 receipts · 1 journal entries/);
+  const preview=(await (await destination.c.request.get(destination.origin+'/api/workspace')).json()).workspace;
+  assert.equal(preview.store.name,'Recovery Fixture');
+  assert.equal(preview.products.length,0);
+  await destination.p.getByRole('button',{name:'Import this backup',exact:true}).click();
+  await destination.p.getByText('Company backup loaded.',{exact:true}).waitFor();
+  const restored=(await (await destination.c.request.get(destination.origin+'/api/workspace')).json()).workspace;
+  assert.equal(restored.store.name,'Source Fixture');
+  assert.equal(restored.products[0].stock,8);
+  assert.equal(restored.journal.length,1);
+  assert.equal((await destination.c.request.get(destination.origin+'/api/team/staff')).status(),200);
 });

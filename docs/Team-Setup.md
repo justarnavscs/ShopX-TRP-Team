@@ -42,13 +42,13 @@ On macOS/Linux, set the same variables using `export`. For a hostname with a pub
 ### 4. Bring over the account-free company
 
 1. In the **original browser profile and app URL** that holds the data, open **Settings → Download backup**. Save the JSON to a protected folder, not to the GitHub checkout.
-2. Start Team Edition. After owner setup and **before saving a store profile, entering transactions, or importing another backup**, open **Settings → Load the company from a ShopX backup → Review backup**. Read the store name and counts, then confirm.
+2. Start Team Edition. After owner setup and **before saving a store profile, entering transactions, or importing another backup**, open **Settings → Import backup → Review backup**. Read the store name, product, receipt and journal counts, then confirm. To recover an export once a company has saved changes, always start a separate server with a new data folder first.
 3. Check the latest receipt, stock quantities and trial balance before inviting staff. Export a fresh data-only backup after migration. Local profiles, role previews and local-only files are not synced into staff accounts. Team identities are created by invite. Save the original export separately.
 
 ### 5. Protect the server and recover
 
 - **Data location:** `.shopx-team/` next to your running directory by default; change it with `SHOPX_DATA` to a protected, persistent directory. On Linux/macOS it must be private to the operating-system account (0700). On Windows, restrict access to the service/owner account with NTFS permissions. This release does not encrypt the database on disk; use an encrypted disk or volume and protect host access.
-- **Data-only backup:** **Settings → Download backup** exports a company JSON snapshot, not login credentials. Put it in encrypted, restricted storage. Restore to a fresh server before any company edits.
+- **Data-only backup:** **Settings → Download backup** exports a company JSON snapshot, not login credentials or the merchant UPI ID. Put it in encrypted, restricted storage. Restore to a fresh server before any company edits.
 - **Full server backup:** stop ShopX cleanly and copy the entire private data folder, then restart. Restrict and encrypt backups. To test, restore a copy on a different private machine or port; don't point two processes at one data file. An old backup may contain sessions or invitations that have not yet expired. A data-only restore is safer when past sessions or old staff access must not carry forward.
 - **Refresh after a conflict:** if another device saved first, refresh and review the result before retrying. When an action's outcome is uncertain, retry the same action once before entering it again. The server will recognize the retry.
 - **Troubleshooting:** if the URL won't open, check that the server is running and the phone and host are on the same trusted Wi-Fi, then check the exact URL, certificate, and firewall. Guest Wi-Fi often isolates devices. If setup appears unexpectedly or data looks missing, check the server address and data directory. The hosted account-free app still opens separately and cannot show shared records.

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
-import {ACCOUNTS,event,post,postingDelta,toCents,today,validDate,requireThat} from './core.mjs';
+import {ACCOUNTS,event,post,postingDelta,roundRatio,stockState,toCents,today,validDate,requireThat} from './core.mjs';
 
 export const VOUCHER_TYPES=['Journal','Payment','Receipt','Contra'];
 export const BOOK_DEFAULTS={accountGroups:[],ledgerAccounts:[],costCentres:[],budgets:[],scenarios:[],plans:[],voucherTypes:[]};
@@ -267,6 +267,26 @@ export function ledgerReport(s,account,{from='',through=today(),centre=''}={}) {
     else rows.push({...j,debit,credit,balance});
   }
   return {info,opening,rows,closing:balance};
+}
+// Live stock is a snapshot, not a historical register. Always compare all
+// posted dates, not a filtered report or an optional planning scenario.
+export function inventoryAccounting(s) {
+  const ledger=ledgerReport(s,'Inventory',{through:'9999-12-31'});
+  const items=s.products.map(p=>{
+    need(isAmount(p.value)&&isAmount(p.stock),'Inventory cost or quantity is unavailable.');
+    return {sku:p.sku,name:p.name,stock:p.stock,reorder:p.reorder,value:p.value,
+      average:p.stock?roundRatio(p.value,1,p.stock):null,
+      low:!p.archived&&p.stock<=p.reorder,status:stockState(p)};
+  }).sort((a,b)=>Number(b.low)-Number(a.low)||a.sku.localeCompare(b.sku));
+  // The register already incorporates stock movements and partial sales.
+  // Rounded unit cost × units can differ from its actual value by paise.
+  const register=total(items,p=>p.value);
+  const variance=ledger.closing-register;
+  need(isAmount(register)&&Number.isSafeInteger(variance)&&ledger.rows.every(
+    r=>isAmount(r.debit)&&isAmount(r.credit)&&Number.isSafeInteger(r.balance)),
+    'These amounts exceed the safe accounting range.');
+  return {items,register,closing:ledger.closing,variance,low:items.filter(p=>p.low).length,
+    lastDate:ledger.rows.at(-1)?.date||'',recent:ledger.rows.slice(-25).reverse()};
 }
 export function cashFlow(s,{from='',through=today()}={}) {
   const liquid=new Set(ledgerIndex(s).filter(a=>a.liquid).map(a=>a.id));
