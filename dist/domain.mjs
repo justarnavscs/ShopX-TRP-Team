@@ -78,6 +78,7 @@ export function execute(s,access,actor,type,data) {
     }
     case 'sale':
       need(access,'Point of sale');
+      if (data.method==='Split with balance'&&!access.owner) throw new AppError(403,'Only the owner may leave a split balance.');
       if (data.orderId) need(access,'Orders');
       result=createBill(s,data.cart,data,data.orderId).id; break;
     case 'order':

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
+import {splitCSVRow} from './csv-row.mjs';
 import {event,id,toCents,toCount} from '../dist/core.mjs';
 import {AppError,execute} from '../dist/domain.mjs';
 
@@ -13,39 +14,6 @@ const hash=s=>createHash('sha256').update(s).digest('hex');
 const upper=s=>String(s??'').toUpperCase();
 const keyFormat=/^[a-f0-9]{24}$/;
 const formulaStart=/^[=+@-]/;
-const unsafeText=/[\x00-\x1F\x7F\u2028\u2029]/;
-
-// An inventory cell is deliberately one line. Quotes and escaped double quotes
-// are accepted, but fields cannot hide additional rows or raw control characters.
-function splitCSVRow(line) {
-  const out=[];
-  let i=0;
-  while(i<=line.length) {
-    if(out.length>=CATALOGUE_COLUMNS.length)throw new Error('Incorrect column count.');
-    let value='';
-    if(line[i]==='"') {
-      let closed=false;
-      for(i++;i<line.length;i++){
-        if(line[i]!=='"'){value+=line[i];continue;}
-        if(line[i+1]==='"'){value+='"';i++;continue;}
-        closed=true;i++;break;
-      }
-      if(!closed||(i<line.length&&line[i]!==','))throw new Error('Invalid quoted field. Use doubled quotes for a literal quote.');
-    }else{
-      const comma=line.indexOf(',',i);
-      const end=comma===-1?line.length:comma;
-      value=line.slice(i,end);
-      if(value.includes('"'))throw new Error('Quote the entire field if it contains quotes or commas.');
-      i=end;
-    }
-    if(unsafeText.test(value))throw new Error('Remove control characters and line breaks from fields.');
-    out.push(value.trim());
-    if(i===line.length)break;
-    i++;
-  }
-  if(out.length!==CATALOGUE_COLUMNS.length)throw new Error('Use all seven template columns, even when barcode or category is blank.');
-  return out;
-}
 
 function rowFields(values) {
   let [sku,name,barcode,category,price,tax,reorder]=values;
@@ -87,7 +55,8 @@ export function reviewCatalogue(csv,products) {
     const line=i+1;
     try {
       if(!lines[i].trim())throw new Error('Remove the blank row.');
-      const product=rowFields(splitCSVRow(lines[i]));
+      const product=rowFields(splitCSVRow(lines[i],CATALOGUE_COLUMNS.length,
+        'Use all seven template columns, even when barcode or category is blank.'));
       const keys=[...new Set([product.sku,upper(product.barcode)].filter(Boolean))];
       const used=keys.find(k=>existing.has(k));
       const firstDuplicate=keys.find(k=>inFile.has(k));

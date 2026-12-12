@@ -565,3 +565,39 @@ body:has([data-form="book-voucher"]) dialog { width: min(860px,calc(100vw - 24px
   body[data-shopx-roll="80"] .counter-roll { width:72mm; }
   .counter-roll p { margin:0 0 1.5mm; }
 }
+
+/* Separate receipt page layouts. Browser/driver support for the requested size varies. */
+.paper-receipt { display:none; }
+@page shopx-a4 { size:A4 portrait; margin:12mm; }
+@page shopx-a5 { size:A5 portrait; margin:9mm; }
+@media print {
+  body[data-shopx-paper] { margin:0; padding:0; }
+  body[data-shopx-paper] #dialog-body > :not(.paper-receipt) { display:none !important; }
+  body[data-shopx-paper] .paper-receipt { display:block; color:#101915; background:#fff; font:10pt/1.4 system-ui,sans-serif; overflow-wrap:anywhere; }
+  body[data-shopx-paper="a4"] { page:shopx-a4; }
+  body[data-shopx-paper="a5"] { page:shopx-a5; }
+  body[data-shopx-paper="a5"] .paper-receipt { font-size:9pt; }
+  .paper-receipt :is(h2,h3,p,ul,dl,dd) { margin:0; }
+  .paper-heading { display:grid; grid-template-columns:minmax(0,3fr) minmax(0,2fr); align-items:start; gap:6mm; padding-bottom:4mm; border-bottom:1pt solid #154332; }
+  .paper-heading h2 { font-size:19pt; line-height:1.1; margin:1mm 0; letter-spacing:-.02em; }
+  body[data-shopx-paper="a5"] .paper-heading h2 { font-size:16pt; }
+  .paper-kicker { text-transform:uppercase; font-size:8pt; letter-spacing:.08em; font-weight:700; }
+  .paper-meta div,.paper-totals div,.paper-payments li { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:2mm; }
+  .paper-meta dd,.paper-totals dd,.paper-payments strong { text-align:right; font-variant-numeric:tabular-nums; }
+  .paper-meta dd { font-weight:700; }
+  .paper-customer,.paper-payments,.paper-foot { margin-top:3mm; }
+  .paper-void { margin-top:3mm!important; padding:2mm; border:1pt solid #000; }
+  .paper-items { width:100%; margin-top:4mm; border-collapse:collapse; min-width:0; table-layout:fixed; }
+  .paper-items thead { display:table-header-group; }
+  .paper-items tr { break-inside:avoid; }
+  .paper-items th,.paper-items td { padding:1.7mm 1.2mm; text-align:right; border-bottom:0.5pt solid #b6beb9; white-space:normal; font-variant-numeric:tabular-nums; }
+  .paper-items th:first-child { width:42%; text-align:left; }
+  .paper-items :is(td,th):nth-child(2) { width:9%; }
+  .paper-items tbody small { display:block; font-weight:400; color:#324b41; }
+  .paper-totals { margin:3mm 0 0 auto!important; max-width:min(92mm,100%); break-inside:avoid; }
+  .paper-totals div { padding:1mm; border-bottom:0.5pt solid #b6beb9; }
+  .paper-totals div:last-child { font-weight:700; }
+  .paper-payments ul { list-style:none; padding:0; margin-top:1mm; }
+  .paper-payments li { padding:.6mm 0; break-inside:avoid; }
+  .paper-foot { border-top:0.5pt solid #8e9a94; padding-top:2mm; font-size:8pt; break-inside:avoid; }
+}

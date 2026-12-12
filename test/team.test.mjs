@@ -439,3 +439,44 @@ test('Accountant receives matching posted balances, not raw documents, edits, se
   assert.equal((await owner('/api/team/revoke',{email})).status,200);
   assert.equal((await reviewer('/api/workspace')).status,401);
 });
+
+test('shared split: cashier retries post once, UPI stays separate, only owners can leave capped balances',async t=>{
+  const f=await fixture(t), {owner}=f;
+  await f.setup();
+  const staff=f.browser(),email='split@example.test';
+  assert.equal((await staff('/api/auth/join',{email,password:pass,code:await f.invite(email)})).status,200);
+  assert.equal((await owner('/api/team/upi-profile',{vpa:'example@bank'})).status,200);
+  const command=(client,type,payload,rev,k=key())=>client('/api/commands',{type,payload,rev,key:k});
+  const product=await command(owner,'product',{sku:'TEA',name:'Tea',price:'100.01',tax:'5',reorder:'1',stock:'5',cost:'50'},0);
+  assert.equal(product.status,200);
+  const id=product.body.result;
+  const cash={method:'Cash',amount:'100'},card={method:'Card',amount:'5.01'};
+  const sale={cart:[{id,quantity:1}],method:'Split',tenders:[cash,card]};
+  for(const changed of [{tenders:[cash,{...card,method:'UPI'}]},{upiQuote:'invalid'},{tenders:[cash,{...card,amount:'5'}]}]){
+    assert.equal((await command(staff,'sale',{...sale,...changed},1)).status,422);
+  }
+  const k=key();
+  const [first,retry]=await Promise.all([command(staff,'sale',sale,1,k),command(staff,'sale',sale,1,k)]);
+  assert.equal(first.status,200);
+  assert.equal(retry.body.result,first.body.result);
+  assert.equal(first.body.workspace.journal.length,0);
+  assert.deepEqual(first.body.workspace.invoices[0].payments.map(p=>p.amount),[10000,501]);
+  assert.equal((await command(staff,'sale',{...sale,tenders:[card,cash]},1,k)).status,409);
+  assert.equal((await command(staff,'sale',sale,1)).status,409);
+  const saved=await command(owner,'party',{type:'Customer',name:'Credit customer',creditLimit:'5.01'},2);
+  assert.equal(saved.status,200);
+  const partial={...sale,method:'Split with balance',partyId:saved.body.workspace.parties[0].id,tenders:[cash]};
+  assert.equal((await command(staff,'sale',partial,3)).status,403);
+  assert.equal((await command(owner,'sale',partial,3)).status,200);
+  assert.equal((await command(owner,'sale',partial,4)).status,422);
+  await f.restart();
+  const snapshot=(await owner('/api/workspace')).body.workspace;
+  assert.equal(snapshot.rev,4);
+  assert.equal(snapshot.invoices.length,2);
+  assert.equal(snapshot.products[0].stock,3);
+  assert.equal(snapshot.journal.filter(j=>j.type==='Payment').length,3);
+  const bill=snapshot.invoices[0];
+  assert.equal(bill.partyId,partial.partyId);
+  assert.equal(bill.total-bill.payments[0].amount,501);
+  assert.equal((await command(owner,'payment',{id:bill.id,...card},4)).status,200);
+});

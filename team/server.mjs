@@ -16,6 +16,7 @@ import {createSalesTransfer,exportSales,saleReferences} from './sales-transfer.m
 import {financeProjection} from './accountant.mjs';
 import {setupUpi} from './upi.mjs';
 import {createPhysicalCount} from './physical-count.mjs';
+import {createCustomerImport,CUSTOMER_TEMPLATE} from './customer-import.mjs';
 import {setupCatalogueImport} from './catalogue-import.mjs';
 
 const assets=fileURLToPath(new URL('../dist/',import.meta.url));
@@ -167,6 +168,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
     if(!permission||!a.flags.includes(permission))bad(403,'This action is unavailable for your role.');
     if(type==='product'&&!a.flags.includes('stock')&&!payload.id&&Number(payload.stock||0)!==0)bad(403,'Only staff with stock access can enter opening stock.');
   };
+  const customers=createCustomerImport();
   const catalogue=setupCatalogueImport({allow,accessOf,read,save,valid,inTx,get,run,snapshot});
   const headers={
     'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
@@ -255,6 +257,11 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       const user=userOf(req);
       if(!user) bad(401,'Sign in to your ShopX team.');
       if(method==='GET'&&p==='/api/workspace') return json(res,200,snapshot(read(),user));
+      if(method==='GET'&&p==='/api/team/customers/template'){
+        mustOwner(user);
+        res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="shopx-new-customers-template.csv"'}).end(CUSTOMER_TEMPLATE);
+        return;
+      }
       if(method==='GET'&&p==='/api/team/catalogue/template') {
         const csv=catalogue.template(user);
         res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="shopx-new-products-template.csv"'}).end(csv);
@@ -371,6 +378,10 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
         mustOwner(user);
         return json(res,200,physicalCount.preview(read(),user,v));
       }
+      if(p==='/api/team/customers/preview'){
+        mustOwner(user);
+        return json(res,200,customers.preview(read(),user,v));
+      }
       if(p==='/api/team/catalogue/preview')return json(res,200,catalogue.preview(user,v));
       if(p==='/api/team/catalogue/import')return json(res,200,catalogue.commit(user,v));
       if(p==='/api/commands'){
@@ -386,6 +397,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
           if(!charge&&s.rev!==v.rev) bad(409,'The company changed on another device. Refresh, then review before retrying.');
           const {next,result=null}=v.type==='physical-count'
             ?physicalCount.commit(s,user,v.payload)
+            :v.type==='customer-import'?customers.commit(s,user,v.payload)
             :apply(s,v.type,v.payload,accessOf(user),user);
           upi.recordSale(next,result,charge);
           next.rev=s.rev+1;valid(next);save(next);

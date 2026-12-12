@@ -23,6 +23,7 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   const owner=await browser.newContext({viewport:{width:1280,height:840}});
   const phone=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
   const desktopPage=await owner.newPage(), mobilePage=await phone.newPage(), errors=[];
+  await mobilePage.addInitScript(()=>{window.print=()=>{window.__shopxPrintPaper=document.body.dataset.shopxPaper;};});
   for(const p of [desktopPage,mobilePage]){
     p.setDefaultTimeout(6500);
     p.on('pageerror',e=>errors.push(e.message));
@@ -86,6 +87,22 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   await mobilePage.getByRole('button',{name:/Test tea/}).click();
   await mobilePage.getByRole('button',{name:'Issue receipt'}).click();
   await mobilePage.getByRole('heading',{name:'Receipt SX-00001',exact:true}).waitFor({timeout:7000});
+  for(const paper of ['A4','A5']){
+    await mobilePage.getByRole('button',{name:'Print '+paper,exact:true}).click();
+    assert.equal(await mobilePage.evaluate(()=>window.__shopxPrintPaper),paper.toLowerCase());
+    await mobilePage.emulateMedia({media:'print'});
+    assert.equal(await mobilePage.locator('.paper-receipt').isVisible(),true);
+    assert.match(await mobilePage.locator('.paper-receipt').innerText(),/Test tea[\s\S]*₹100\.00/);
+    if (true) {
+      const pdf=await mobilePage.pdf({preferCSSPageSize:true});
+      const box=pdf.toString('latin1').match(/\/MediaBox \[0 0 ([0-9.]+) ([0-9.]+)\]/);
+      const [w,h]=paper==='A4'?[595,842]:[420,595];
+      assert.ok(box&&Math.abs(Number(box[1])-w)<2&&Math.abs(Number(box[2])-h)<2,'Wrong PDF paper size for '+paper);
+    }
+    await mobilePage.emulateMedia({media:'screen'});
+  }
+  await mobilePage.evaluate(()=>window.dispatchEvent(new Event('afterprint')));
+  assert.equal(await mobilePage.evaluate(()=>document.body.dataset.shopxPaper),undefined);
   await mobilePage.getByRole('button',{name:'Close dialog',exact:true}).click();
   await mobilePage.getByRole('button',{name:/Test tea/}).click();
   await mobilePage.locator('form[data-form=bill] select[name=method]').selectOption('UPI');

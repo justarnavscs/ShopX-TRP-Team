@@ -1,5 +1,6 @@
+import {paperReceipt} from './paper-receipt.mjs';
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
-import {METHODS,PERMISSIONS,accountKeys,money,today,id,initializeMoneyCore,moneyEngine,requireThat,blank,priced,outstanding,billStatus,stockState,balances,dateOffset,validateBackup,validDate,toCount,toCents,cashMovement} from './core.mjs';
+import {METHODS,SPLIT_METHODS,salePayments,PERMISSIONS,accountKeys,money,today,id,initializeMoneyCore,moneyEngine,requireThat,blank,priced,outstanding,billStatus,stockState,balances,dateOffset,validateBackup,validDate,toCount,toCents,cashMovement} from './core.mjs';
 import {localRequest,pickCompany,newCompany,importCompany} from './local.mjs';
 import {shared,teamRequest,teamAuth} from './team-client.mjs';
 import {TEAM_PERMISSION_LABELS,teamWrites} from './team-roles.mjs';
@@ -10,6 +11,7 @@ import {amountDue,aging,report,migrate} from './erp.mjs';
 import {valid as validateWorkspace} from './operations.mjs';
 import {drive,loadIdentity,connectDrive,disconnectDrive,driveConnected,driveClientIdKey,validClientId,sealBackup,unsealBackup} from './drive.mjs';
 import {ledgerIndex,ledgerName,centreName} from './books.mjs';
+import {customerKhata,khataDraft,khataMoney,khataStatus} from './khata.mjs';
 import {booksUi} from './books-ui.mjs';
 await initializeMoneyCore();
 const ICONS = {
@@ -193,7 +195,12 @@ function openDialog(label,html) {
 }
 function closeDialog() { if (dialog.open) dialog.close(); }
 dialog.addEventListener('close',()=>{ if (!dialog.open) {counterScanner.closed();delete document.body.dataset.shopxRoll;$('dialog-body').replaceChildren();} });
-window.addEventListener('afterprint',()=>delete document.body.dataset.shopxRoll);
+function resetPrintFormat(){
+  delete document.body.dataset.shopxRoll;
+  delete document.body.dataset.shopxPaper;
+}
+window.addEventListener('afterprint',resetPrintFormat);
+dialog.addEventListener('close',resetPrintFormat);
 function route() {
   const request = location.hash.slice(1).split('/')[0] || 'overview';
   return Object.hasOwn(names,request)?request:'overview';
@@ -347,6 +354,28 @@ function basketCount() {
   const units=sum(cartRows(),r=>r.quantity);
   return units ? qty(units)+(units===1?' unit in basket':' units in basket') : 'Empty basket';
 }
+function splitRows(data) {
+  return SPLIT_METHODS.map((method,i)=>({method,amount:data['tender'+i]})).filter(r=>r.amount);
+}
+function splitSummary(total) {
+  try {
+    const paid=splitRows(checkoutDraft).reduce((sum,r)=>sum+toCents(r.amount),0);
+    const left=total-paid;
+    const label=left<0?'Over by':checkoutDraft.method==='Split with balance'?'Customer balance':'Remaining';
+    return 'Paid '+money(paid)+' · '+label+' '+money(Math.abs(left));
+  } catch(error) {return error.message;}
+}
+function splitFields(total) {
+  const credit=checkoutDraft.method==='Split with balance';
+  if(!credit&&checkoutDraft.method!=='Split')return '';
+  return notice((credit?'Select a saved customer. The rest will be due from them.':'Enter two or three payments that cover the total.')+
+    ' Only record payments already received. Leave unused fields blank. UPI is separate.')+
+    panelGrid(SPLIT_METHODS.map((method,i)=>field(method+' (₹)',decimal('tender'+i,checkoutDraft['tender'+i]||'',false))))+
+    '<p data-split-summary role="status">'+esc(splitSummary(total))+'</p>';
+}
+function checkoutTotal() {
+  return (state.orders.find(o=>o.id===orderToBill)||basketPrice()).total;
+}
 function basket() {
   const order=state.orders.find(o=>o.id===orderToBill);
   if (!cart.size) return empty('Add a product or scan its barcode to begin.');
@@ -359,20 +388,26 @@ function basket() {
   const lines=breakdown.rows.map(r=>'<div class="cart-line"><div><strong>'+esc(r.name)+'</strong><br><small>'+money(r.price)+' each</small></div><div class="quantity">'+(order?qty(r.qty):
     '<button type="button" class="icon-button" data-action="less" data-id="'+r.id+'" aria-label="Remove one '+esc(r.name)+'">−</button><input type="text" inputmode="numeric" value="'+r.qty+'" data-quantity="'+r.id+'" aria-label="Quantity for '+esc(r.name)+'"><button type="button" class="icon-button" data-action="more" data-id="'+r.id+'" aria-label="Add one '+esc(r.name)+'">+</button>')+'</div><strong data-line-total="'+r.id+'">'+money(r.net+r.tax)+'</strong></div>').join('');
   const type=receiptMode==='order'?'order':'bill';
+  const canCredit=!shared||!!access?.owner;
+  const savedCustomers=!order&&state.parties?.some(p=>!p.archived&&p.type!=='Supplier');
+  const methods=optionsForMethod(canCredit,checkoutDraft.method)+
+    opt('Split payment','Split',checkoutDraft.method==='Split')+
+    (canCredit&&savedCustomers?opt('Split with balance','Split with balance',checkoutDraft.method==='Split with balance'):'');
   const formFields = receiptMode==='order' ?
     panelGrid([field('Customer',input('customer',{required:true,value:checkoutDraft.customer})),field('Due date',input('due',{type:'date',value:checkoutDraft.due}))])+
     field('Order note',input('note',{max:240,value:checkoutDraft.note})) :
     panelGrid([field('Customer',input('customer',{value:order?.customer||checkoutDraft.customer||'',placeholder:'Walk-in customer',extra:order?'readonly':''})),
-      field('Payment method',select('method',optionsForMethod(!shared||!!access?.owner,checkoutDraft.method))),
-      ...(!order&&state.parties?.some(p=>p.type!=='Supplier')?[field('Saved customer',select('partyId',partyOptions('Customer',checkoutDraft.partyId,true)))]:[]),
+      field('Payment method',select('method',methods)),
+      ...(savedCustomers?[field('Saved customer',select('partyId',partyOptions('Customer',checkoutDraft.partyId,true)))]:[]),
       ...(!shared||access?.owner?[field('Payment due date',input('due',{type:'date',value:checkoutDraft.due}))]:[]),
       ...(state.costCentres?.length?[field('Cost centre',select('centre',opt('Unallocated','')+state.costCentres.map(c=>opt(c.name,c.id,c.id===checkoutDraft.centre)).join('')))]:[])]);
+  const split=type==='bill'?'<div data-split>'+splitFields(breakdown.total)+'</div>':'';
   const discounts=order||shared&&!access?.owner?'':panelGrid([
     field('Percentage discount',decimal('discountPercent',checkoutDraft.discountPercent||'',false)),
     field('Additional fixed discount (₹)',decimal('discountAmount',checkoutDraft.discountAmount||'',false))
   ]);
   return '<div>'+lines+'</div><div class="layout-gap" id="basket-totals">'+basketSubtotals(breakdown)+'</div>'+
-    '<div class="layout-gap">'+form(type,formFields+discounts,type==='order'?'Save open order':state.teamUpiEnabled&&checkoutDraft.method==='UPI'?'Show UPI QR':'Issue receipt')+'</div>';
+    '<div class="layout-gap">'+form(type,formFields+discounts+split,type==='order'?'Save open order':state.teamUpiEnabled&&checkoutDraft.method==='UPI'?'Show UPI QR':'Issue receipt')+'</div>';
 }
 function pos() {
   const labels={sale:'Current sale',order:'Order details'};
@@ -524,6 +559,7 @@ function settings() {
         field('Tax registration ID',input('taxId',{value:state.store.taxId,max:40})),field('Address',input('address',{value:state.store.address,max:300})),
         field('Tax label',input('taxLabel',{value:state.store.taxLabel,required:true,max:24}))]),'Save store profile'))+
     (shared?panel(panelHead('UPI at the counter','Create an amount-specific QR at checkout. ShopX never receives UPI PINs and does not automatically verify incoming payments.',button('Merchant UPI ID','team-upi-profile',{kind:'flat'}))):'')+
+    (shared&&access?.owner?panel(panelHead('Customer directory','Add customers in bulk without changing existing parties or balances.',button('Import new customers','customer-import'))):'')+
     panel(panelHead('Backups and migration')+
       (shared?
         notice('Download a plain JSON backup and keep it protected. An existing backup can only be loaded before entering shared-company records.')+
@@ -639,6 +675,51 @@ dialog.addEventListener('click',e=>{
   if (e.target.closest('.command-list [data-action="ledger-open"]')) closeDialog();
 });
 
+const customerReviews=new WeakMap();
+function requireCustomerOwner(){
+  requireThat(shared&&access?.owner&&!role,'Only the Team owner can import customers.');
+}
+function customerUploadDialog(){
+  requireCustomerOwner();
+  requireThat(!working&&!pendingWrite,'Finish the pending change before importing.');
+  openDialog('Import new customers',
+    notice('Enter a name for each customer. Phone (7–15 digits), GSTIN and address are optional. Keep all four columns. Duplicate names, phone numbers or GSTINs block the whole file.')+
+    '<div class="layout-gap"><a class="button" href="./api/team/customers/template" download="shopx-new-customers-template.csv">Download CSV template</a></div>'+
+    '<div class="layout-gap">'+form('customer-preview',field('New customers CSV',input('customerFile',{type:'file',required:true,extra:'accept=".csv,text/csv"'}),
+      'UTF-8 CSV. Up to 300 customers and 200,000 bytes. No balances, credit terms or messages.'),'Preview CSV')+'</div>');
+}
+async function previewCustomers({customerFile},element){
+  requireCustomerOwner();
+  requireThat(customerFile?.size>0&&customerFile.size<=200_000,'Choose a nonempty UTF-8 CSV up to 200,000 bytes.');
+  let csv;
+  try{csv=new TextDecoder('utf-8',{fatal:true}).decode(await customerFile.arrayBuffer());}
+  catch{throw new Error('Save the spreadsheet as a UTF-8 CSV and try again.');}
+  if(!element.isConnected||!dialog.open)return;
+  const {rows,errors,errorCount,signature,expires}=await teamRequest('./api/team/customers/preview',JSON.stringify({csv,rev:state.rev}));
+  if(!element.isConnected||!dialog.open)return;
+  if(errorCount){
+    openDialog('Fix the customer CSV',
+      notice('No customers were added. Showing '+qty(errors.length)+' of '+qty(errorCount)+' issues. Fix the file and preview again.')+
+      table(['CSV line','What to fix'],errors.map(e=>cell(esc(e.line))+cell(esc(e.reason))))+
+      '<div class="layout-gap">'+button('Choose corrected CSV','customer-import',{kind:'primary'})+'</div>');
+    return;
+  }
+  openDialog('Review new customers',
+    notice('Nothing has been saved yet. These customers start at ₹0 owed with a ₹0 credit limit. You can change limits later in Parties. Review expires in 10 minutes.')+
+    table(['CSV line','Customer','Phone','GSTIN','Address'],rows.map(({line,customer:p})=>
+      cell(esc(line))+cell(esc(p.name))+cell(esc(p.phone||'—'))+cell(esc(p.gstin||'—'))+cell(esc(p.address||'—'))))+
+    form('customer-confirm','<label class="checkbox"><input type="checkbox" name="confirmed" required> I checked all '+qty(rows.length)+' new customer records.</label>','Confirm import')+
+    button('Choose a different CSV','customer-import',{kind:'flat'}));
+  customerReviews.set(dialog.querySelector('[data-form="customer-confirm"]'),{csv,expires,signature});
+}
+async function confirmCustomers({confirmed},element){
+  requireCustomerOwner();
+  const review=customerReviews.get(element);
+  requireThat(review&&confirmed==='on','Review and confirm the customer list.');
+  const {added}=await update('settings','customer-import',{...review,confirmed:true});
+  return qty(added)+' new '+(added===1?'customer imported.':'customers imported.');
+}
+
 function catalogueUploadDialog() {
   permitted('inventory');
   requireThat(shared&&teamCan('products'),'Product importing is restricted for this role.');
@@ -728,7 +809,7 @@ function receiptDetails(bill) {
     (bill.party?.gstin?'<div><dt>Customer GSTIN</dt><dd>'+esc(bill.party.gstin)+'</dd></div>':'')+
     (bill.party?.address?'<div><dt>Customer address</dt><dd>'+esc(bill.party.address)+'</dd></div>':'')+
     '<div><dt>Status</dt><dd>'+statusPill(billStatus(bill))+'</dd></div></dl>';
-  const controls=[button('Print / save PDF','print',{icon:'print'}),button('Print 58 mm','print-roll',{id:'58'}),button('Print 80 mm','print-roll',{id:'80'}),button('Download text','bill-text',{id:bill.id,icon:'download'})];
+  const controls=[button('Print A4','print-paper',{id:'a4',icon:'print'}),button('Print A5','print-paper',{id:'a5'}),button('Print 58 mm','print-roll',{id:'58'}),button('Print 80 mm','print-roll',{id:'80'}),button('Download text','bill-text',{id:bill.id,icon:'download'})];
   if (!bill.demo&&!bill.voided&&allowed('whatsapp')) controls.push(button('Prepare WhatsApp draft','bill-draft',{id:bill.id}));
   if (manage&&!bill.voided) {
     if (outstanding(bill)>0) controls.push(button('Record payment','payment',{id:bill.id,kind:'primary'}));
@@ -747,7 +828,7 @@ function receiptDetails(bill) {
     (bill.payments.length?table(['Payment date','Method','~Amount'],bill.payments.map(p=>cell(formatted(p.date))+cell(esc(p.method)+(p.upiReference?'<br><small>UPI ref: '+esc(p.upiReference)+'</small>':''))+numeric(money(p.amount)))):'')+
     '<div class="notice">Verification code <strong>'+esc(bill.code)+'</strong><br>Verification phrase <strong>'+esc(bill.phrase)+'</strong></div>'+
     '<div class="no-print">'+actions(controls)+'</div></div>'+
-    '<article class="counter-roll" aria-hidden="true">'+receiptText(bill).split('\n').map(line=>'<p>'+esc(line)+'</p>').join('')+'</article>');
+    '<article class="counter-roll" aria-hidden="true">'+receiptText(bill).split('\n').map(line=>'<p>'+esc(line)+'</p>').join('')+'</article>'+paperReceipt(bill));
 }
 function receiptText(bill) {
   return [
@@ -757,6 +838,7 @@ function receiptText(bill) {
     ...(bill.discount?['Discount '+money(bill.discount)]:[]),'Subtotal '+money(bill.net),bill.store.taxLabel+' '+money(bill.tax),'Total '+money(bill.total),
     ...(bill.voided?['Voided '+formatted(bill.voided.date),'Reason '+bill.voided.reason]:['Balance due '+money(outstanding(bill))]),
     ...bill.payments.filter(p=>p.upiReference).map(p=>'UPI reference '+p.upiReference),
+    ...(!bill.voided?bill.payments.map(p=>'Recorded '+p.method+' '+money(p.amount)):[]),
     'Verification code '+bill.code,'Verification phrase '+bill.phrase
   ].filter(Boolean).join('\n');
 }
@@ -990,6 +1072,11 @@ const formHandlers = {
     return 'Stock movement recorded.';
   },
   async bill(data) {
+    if(data.method==='Split'||data.method==='Split with balance'){
+      data.tenders=splitRows(data);
+      SPLIT_METHODS.forEach((_,i)=>delete data['tender'+i]);
+      salePayments(data,checkoutTotal());
+    }
     const payload={...data,cart:cartRows(),orderId:orderToBill};
     if(shared&&state.teamUpiEnabled&&payload.method==='UPI')return showUpiQr(payload);
     const billId=await update('pos','sale',payload);
@@ -1059,6 +1146,8 @@ const formHandlers = {
     const result=await update('accounting','cash-count',data);
     return 'Cash count saved. Variance '+money(result.variance)+'.';
   },
+  'customer-preview':previewCustomers,
+  'customer-confirm':confirmCustomers,
   async 'catalogue-preview'({productFile},element){
     permitted('inventory');
     requireThat(shared&&teamCan('products'),'Product importing is restricted for this role.');
@@ -1229,6 +1318,17 @@ document.addEventListener('input',e=>{
   const checkout=e.target.closest('form[data-form="bill"],form[data-form="order"]');
   if(checkout) {
     checkoutDraft[e.target.name]=e.target.value;
+    const split=checkout.querySelector('[data-split]');
+    if(split){
+      const status=checkout.querySelector('[data-error]');
+      if(e.target.name==='method')split.innerHTML=splitFields(0);
+      const summary=split.querySelector('[data-split-summary]');
+      if(summary||e.target.name==='method'){
+        status.textContent='';
+        try {if(summary)summary.textContent=splitSummary(checkoutTotal());}
+        catch(error){summary.textContent=error.message;}
+      }
+    }
     if(e.target.name==='method'&&state.teamUpiEnabled){
       const submit=checkout.querySelector('button[type="submit"]');
       if(submit)submit.textContent=e.target.value==='UPI'?'Show UPI QR':'Issue receipt';
@@ -1311,6 +1411,7 @@ const uiActions = {
     download('shopx-paid-sales-'+date+'-'+(blank?'template':Number(index)+1)+'.csv',blank?template:files[index].csv,'text/csv;charset=utf-8');
   },
   ...expert.triggers,
+  'customer-import':customerUploadDialog,
   'catalogue-import':catalogueUploadDialog,
   async 'catalogue-import-confirm'(){
     permitted('inventory');
@@ -1344,8 +1445,15 @@ const uiActions = {
     $('catalogue').innerHTML=productButtons();
   },
   'print-roll'(width){
-    if(!['58','80'].includes(width)||!dialog.querySelector('.counter-roll'))return;
+    if(!['58','80'].includes(width)||!dialog.open||!dialog.querySelector('.counter-roll'))return;
+    resetPrintFormat();
     document.body.dataset.shopxRoll=width;
+    window.print();
+  },
+  'print-paper'(format){
+    if(!['a4','a5'].includes(format)||!dialog.open||!dialog.querySelector('.paper-receipt'))return;
+    resetPrintFormat();
+    document.body.dataset.shopxPaper=format;
     window.print();
   },
   async 'team-staff'(){
@@ -1424,6 +1532,8 @@ const uiActions = {
   'drive-disconnect'() {disconnectDrive();return driveDialog();},
   'drive-select':restoreDriveDialog,
   async 'company-switch'(id) { requireThat(!role&&!working,'Exit the role preview before changing companies.'); await pickCompany(id); await activateCompany(); },
+  'khata-review':khataReview,
+  'khata-copy':khataCopy,
   'new-party':()=>partyDialog(),
   'edit-party':id=>partyDialog(state.parties.find(p=>p.id===id)),
   'new-purchase':()=>purchaseDialog('bill'),
@@ -1622,12 +1732,63 @@ function partyOptions(type,selected='',optional=false) {
   return opt(optional?'Walk-in or unlisted':'Choose a '+type.toLowerCase(),'')+
     state.parties.filter(p=>!p.archived&&(p.type===type||p.type==='Both')).map(p=>opt(p.name,p.id,p.id===selected)).join('');
 }
+const canReviewKhata=()=>access?.owner===true&&!role&&allowed('parties');
+function khataPanel() {
+  if(!canReviewKhata())return '';
+  const {customers,unlinked,asOf}=customerKhata(state);
+  const rows=customers.map(r=>cell(button(r.name,'khata-review',{id:r.id,kind:'flat'}))+
+    numeric(khataMoney(r.total))+numeric(khataMoney(r.late))+numeric(khataMoney(r.now))+
+    numeric(khataMoney(r.later))+numeric(khataMoney(r.undated)));
+  return panel(panelHead('Customer khata · Udhaar','Open sales as of '+formatted(asOf)+' (IST). Select a customer to review receipts and prepare a reminder.')+
+    table(['Customer','~Open balance','~Overdue','~Due today','~Upcoming','~No due date'],rows,
+      'No open sales linked to active customers. Choose a saved customer at checkout to track credit here.')+
+    (unlinked?notice('Open receipts outside this list: '+qty(unlinked)+'. Review them in Accounting. Names alone are never matched.'):''));
+}
+function khataReview(partyId) {
+  requireThat(canReviewKhata(),'Only the owner can review the customer khata.');
+  const row=customerKhata(state).customers.find(c=>c.id===partyId);
+  requireThat(row,'This balance is no longer open. Refresh Parties.');
+  const rows=row.bills.map(b=>cell(button(b.id,'bill',{id:b.id,kind:'flat'}))+
+    cell(b.due?formatted(b.due):'—')+cell(khataStatus[b.status])+numeric(khataMoney(b.amount)));
+  openDialog('Khata · '+row.name,'<div class="stack">'+
+    notice('Customer '+esc(row.id)+' · '+khataMoney(row.total)+' open. Select a receipt to review or record payment.')+
+    table(['Receipt','Due date','Status','~Open'],rows)+
+    field('Reminder draft','<textarea readonly rows="7" id="khata-draft">'+esc(khataDraft(row))+'</textarea>',
+      'Check the recipient and amounts before sharing. Copying puts the balance on your device clipboard. Nothing is sent.')+
+    actions([button('Copy reminder','khata-copy',{id:row.id,kind:'primary'})])+
+    '<p role="status" id="khata-status"></p>'+errorBox+'</div>');
+}
+async function khataCopy(partyId) {
+  const draft=$('khata-draft'), status=$('khata-status');
+  requireThat(canReviewKhata()&&dialog.open&&draft&&status,'Review this balance first.');
+  status.textContent='';
+  try {
+    const snapshot=await request('./api/workspace');
+    if(!dialog.open||!draft.isConnected)return;
+    requireThat(canReviewKhata()&&snapshot.access.owner===true&&snapshot.company.id===company.id&&
+      snapshot.workspace.rev===state.rev,'Workspace changed. Refresh and review the balance again.');
+    const row=customerKhata(snapshot.workspace).customers.find(c=>c.id===partyId);
+    requireThat(row&&khataDraft(row)===draft.value,'Balance changed. Refresh and review it again.');
+  } catch(error) {
+    if(!dialog.open||!draft.isConnected)return;
+    draft.value='';
+    dialog.querySelector('[data-action="khata-copy"]').disabled=true;
+    throw error;
+  }
+  try {
+    await navigator.clipboard.writeText(draft.value);
+    status.textContent='Reminder copied. Nothing was sent.';
+  } catch {
+    draft.focus();draft.select();
+    status.textContent='Automatic copying is unavailable. Copy the selected text manually.';
+  }
+}
 function partiesPage() {
   const rows=state.parties.map(p=>cell(button(p.name,'edit-party',{id:p.id,kind:'flat'}))+cell(esc(p.id))+
     cell(statusPill(p.type))+cell(esc(p.phone||'—'))+cell(esc(p.gstin||'—'))+numeric(p.creditLimit==null?'—':money(p.creditLimit)));
   const agingRows=aging(state);
   return title('Parties','Maintain customer and supplier records.',button('New party','new-party',{kind:'primary',icon:'plus'}))+
-    panel(panelHead('Party register')+table(['Party','Code','Role','Phone','GSTIN','~Credit limit'],rows,'Add your first customer or supplier.'))+
+    khataPanel()+panel(panelHead('Party register')+table(['Party','Code','Role','Phone','GSTIN','~Credit limit'],rows,'Add your first customer or supplier.'))+
     (allowed('reports')?panel(panelHead('Receivables and payables','Open balances by document')+agingTable(agingRows)):'');
 }
 function partyDialog(p) {

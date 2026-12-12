@@ -206,22 +206,52 @@ export function saleTotals(s, cart, input, orderId = '') {
   }
   return {order,totals};
 }
+// Split is a checkout instruction, not a new ledger account or payment type.
+// UPI stays separate: a merchant QR covers the full invoice, never a portion.
+export const SPLIT_METHODS = Object.freeze(['Cash','Card','Bank transfer']);
+export function salePayments({method,tenders,partyId}, total) {
+  const credit = method === 'Split with balance';
+  if (method !== 'Split' && !credit) {
+    requireThat(tenders === undefined,'Select split payment to enter multiple amounts.');
+    requireThat(METHODS.includes(method) || method === 'On account','Choose a payment method.');
+    return method === 'On account' || !total ? [] : [{method,amount:total}];
+  }
+  if (credit) requireThat(typeof partyId === 'string' && partyId,'Select a saved customer for the balance.');
+  requireThat(Array.isArray(tenders) && tenders.length >= (credit ? 1 : 2) && tenders.length <= SPLIT_METHODS.length,
+    credit ? 'Enter at least one payment.' : 'Enter at least two payments.');
+  const seen = new Set(), payments = [];
+  let paid = 0;
+  for (const row of tenders) {
+    requireThat(row && SPLIT_METHODS.includes(row.method) && !seen.has(row.method) &&
+      typeof row.amount === 'string' && Object.keys(row).length === 2,
+      'Use Cash, Card or Bank transfer only once each.');
+    const amount = toCents(row.amount);
+    requireThat(amount > 0,'Leave unused amounts blank. Each payment must be positive.');
+    seen.add(row.method);
+    paid += amount;
+    payments.push({method:row.method,amount});
+  }
+  requireThat(credit ? paid < total : paid === total,
+    credit ? 'Leave a positive customer balance or choose a fully paid sale.' : 'Split payments must equal the receipt total.');
+  return payments;
+}
 export function createBill(s, cart, input, orderId = '', date = today()) {
   const {order,totals}=saleTotals(s,cart,input,orderId);
   const customer = clean(order?.customer || input.customer,90) || 'Walk-in customer';
-  const method = input.method;
-  requireThat(METHODS.includes(method) || method === 'On account','Choose a payment method.');
-  const paid = method === 'On account' ? 0 : totals.total;
+  const payments = salePayments(input,totals.total).map(p=>({...p,id:id(),date}));
+  requireThat(!order || input.method !== 'Split with balance','Fulfil orders with a fully paid split.');
   const bill = {
     id:'SX-' + String(s.seq.bill++).padStart(5,'0'), date, customer, ...totals, ...billKey(s),
-    payments: paid ? [{id:id(), amount:paid, method, date}] : [], voided:null, store:{...s.store}, orderId, demo:s.demo
+    payments, voided:null, store:{...s.store}, orderId, demo:s.demo
   };
   for (const row of bill.rows) {
     const p = s.products.find(item => item.id === row.id);
     move(s,p,-row.qty,-row.cost,'Sale',bill.id,date);
   }
   post(s,'Sale',bill.id,[['Accounts receivable',bill.total,0],['Sales',0,bill.net],['Tax payable',0,bill.tax],['Cost of goods sold',bill.cost,0],['Inventory',0,bill.cost]],date);
-  if (paid) post(s,'Payment',bill.id,[[paymentAccount(method),paid,0],['Accounts receivable',0,paid]],date);
+  for (const {method,amount} of payments) {
+    post(s,'Payment',bill.id,[[paymentAccount(method),amount,0],['Accounts receivable',0,amount]],date);
+  }
   s.invoices.unshift(bill);
   if (order) { order.status = 'Fulfilled'; order.bill = bill.id; }
   event(s,'Issued receipt',bill.id,orderId);
