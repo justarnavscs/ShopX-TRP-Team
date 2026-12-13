@@ -1,0 +1,45 @@
+name: Publish first ShopX preview
+on:
+  push:
+    branches: [codex/publish-preview-20261213]
+    paths: [.github/workflows/publish-shopx-preview.yml]
+permissions: {}
+concurrency:
+  group: publish-shopx-preview-20261213
+  cancel-in-progress: false
+jobs:
+  preview:
+    if: github.repository == 'justarnavscs/ShopX-TRP-Team'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: justarnavscs/ShopX-TRP-Team
+      SOURCE_SHA: 86ad64ce54cd205f436581377a38894474de1754
+      RELEASE_TAG: v0.1.0-preview.1
+    steps:
+      - name: Publish exact reviewed source as a prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$SOURCE_SHA"
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json tagName >/dev/null 2>&1; then
+            gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,isPrerelease
+            exit 0
+          fi
+          err=$(mktemp)
+          if actual=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>"$err"); then
+            test "$actual" = "$SOURCE_SHA"
+          else
+            grep -q 'HTTP 404' "$err" || { cat "$err" >&2; exit 1; }
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$SOURCE_SHA" --silent
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GH_REPO" --verify-tag --prerelease --title 'ShopX TRP Team 0.1.0 Preview' --notes-file - <<'NOTES'
+          First self-hosted Team preview. The owner runs the server, sets up the company once, and invites staff.
+          
+          - Start with the [Team Setup guide](https://github.com/justarnavscs/ShopX-TRP-Team/blob/main/docs/Team-Setup.md). Windows, macOS and Linux hosts require Node.js 24 LTS. Use a trusted HTTPS endpoint for staff on other devices.
+          - Host, access, backup and browser tests passed. This GitHub preview ships source and setup instructions, not a store-approved Android APK or signed desktop installers.
+          - No shared server is hosted by this release. Use sample data until your deployment, backups and access have been verified.
+          NOTES
