@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {once} from 'node:events';
 import {createServer} from 'node:net';
 import {chromium} from 'playwright';
@@ -154,7 +154,7 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   }
 });
 
-test('owner can export a company backup and recover it into a separate empty server',{timeout:45000},async t=>{
+test('owner can recover an encrypted backup into an empty Team host; wrong passphrase does not change it',{timeout:45000},async t=>{
   const roots=[],servers=[];
   const browser=await chromium.launch({headless:true,...(process.env.SHOPX_TEST_CHROMIUM?{executablePath:process.env.SHOPX_TEST_CHROMIUM}:{})});
   t.after(async()=>{
@@ -187,13 +187,38 @@ test('owner can export a company backup and recover it into a separate empty ser
     data:{key:'d'.repeat(24),type:'product',rev:0,payload:{sku:'BACKUP',name:'Backup product',price:'10',tax:'0',stock:'8',cost:'5',reorder:'1'}}});
   assert.equal(response.status(),200,await response.text());
   await old.p.getByRole('link',{name:'Settings',exact:true}).click();
-  const [download]=await Promise.all([old.p.waitForEvent('download'),old.p.getByRole('button',{name:'Download backup',exact:true}).click()]);
-  assert.match(download.suggestedFilename(),/\.json$/);
+  // The Drive option is instructions only; encryption and download are local.
+  const backupPass='backup passphrase fixture only';
+  const transmitted=[];
+  old.p.on('request',r=>transmitted.push([r.url(),r.postData()||'']));
+  await old.p.getByRole('button',{name:'Google Drive option',exact:true}).click();
+  await old.p.getByText(/upload only the encrypted JSON file/).waitFor();
+  await old.p.getByRole('button',{name:'Create encrypted backup',exact:true}).click();
+  await old.p.getByLabel('Backup passphrase',{exact:true}).fill(backupPass);
+  await old.p.getByLabel('Confirm passphrase',{exact:true}).fill(backupPass);
+  const [download]=await Promise.all([old.p.waitForEvent('download'),old.p.getByRole('button',{name:'Download encrypted backup',exact:true}).click()]);
+  assert.match(download.suggestedFilename(),/^shopx-team-encrypted-.*[.]json$/);
+  const sealed=await readFile(await download.path(),'utf8');
+  assert.equal(JSON.parse(sealed).format,'shopx-drive-backup-v1');
+  assert.doesNotMatch(sealed,/Source Fixture|Backup product|source@example/);
+  assert.ok(!transmitted.some(([url,body])=>!url.startsWith(old.origin)||body.includes(backupPass)));
   const destination=await setup('Recovery Fixture','recovery@example.test');
+  const restoreRequests=[];
+  destination.p.on('request',r=>restoreRequests.push([r.url(),r.postData()||'']));
   await destination.p.getByRole('link',{name:'Settings',exact:true}).click();
   await destination.p.locator('input[type=file][name=backup]').setInputFiles(await download.path());
   await destination.p.getByRole('button',{name:'Review backup',exact:true}).click();
-  await destination.p.getByRole('dialog').waitFor({timeout:4000}).catch(async error=>{throw Error(await destination.p.locator('[data-error]').allTextContents(),{cause:error});});
+  await destination.p.getByRole('heading',{name:'Unlock company backup'}).waitFor();
+  await destination.p.getByLabel('Backup passphrase',{exact:true}).fill('wrong password fixture');
+  await destination.p.getByRole('button',{name:'Unlock and review'}).click();
+  await destination.p.getByText('The passphrase is incorrect or the backup has been changed.',{exact:true}).waitFor();
+  assert.ok(!restoreRequests.some(([url])=>url.includes('/api/team/import')));
+  const beforeUnlock=(await (await destination.c.request.get(destination.origin+'/api/workspace')).json()).workspace;
+  assert.equal(beforeUnlock.rev,0);
+  assert.equal(beforeUnlock.store.name,'Recovery Fixture');
+  await destination.p.getByLabel('Backup passphrase',{exact:true}).fill(backupPass);
+  await destination.p.getByRole('button',{name:'Unlock and review'}).click();
+  await destination.p.getByRole('heading',{name:'Load company backup',exact:true}).waitFor({timeout:6000}).catch(async error=>{throw Error(await destination.p.locator('[data-error]').allTextContents(),{cause:error});});
   assert.match(await destination.p.getByRole('dialog').innerText(),/Source Fixture · 1 products · 0 receipts · 1 journal entries/);
   const preview=(await (await destination.c.request.get(destination.origin+'/api/workspace')).json()).workspace;
   assert.equal(preview.store.name,'Recovery Fixture');
@@ -205,6 +230,12 @@ test('owner can export a company backup and recover it into a separate empty ser
   assert.equal(restored.products[0].stock,8);
   assert.equal(restored.journal.length,1);
   assert.equal((await destination.c.request.get(destination.origin+'/api/team/staff')).status(),200);
+  assert.ok(!restoreRequests.some(([url,body])=>!url.startsWith(destination.origin)||body.includes(backupPass)||body.includes('wrong password fixture')));
+  await destination.p.getByRole('link',{name:'Settings',exact:true}).click();
+  assert.equal(await destination.p.getByRole('button',{name:'Review backup',exact:true}).count(),0);
+  await old.p.getByText('Plain JSON export',{exact:true}).click();
+  const [plain]=await Promise.all([old.p.waitForEvent('download'),old.p.getByRole('button',{name:'Download backup',exact:true}).click()]);
+  assert.equal(JSON.parse(await readFile(await plain.path(),'utf8')).products[0].name,'Backup product');
 });
 
 test('owner can invite an Accountant; a phone can inspect trial balance, stock and ledger without edits',{timeout:45000},async t=>{

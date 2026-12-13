@@ -28,7 +28,7 @@ Install Node.js 24 LTS. Extract the entire project and run `node team/server.mjs
 - **Linux:** run `sh ./start-team.sh`.
 - **All three:** `node team/server.mjs` works directly. To shut down, type `stop` and press Enter in the server terminal and wait for **ShopX stopped.**
 
-Open the exact address printed in the terminal, normally `http://127.0.0.1:8787/`. Use the private setup code in that terminal to create the owner account once. Team Edition is not hosted by default; the computer running it must stay on for staff to access it. For phones on the same Wi-Fi, follow the trusted HTTPS configuration in the linked Team Setup guide.
+Open the exact address printed in the terminal, normally `http://127.0.0.1:8787/`. Use the private setup code in that terminal to create the owner account once. Team Edition is not hosted by default; the computer running it must stay on for staff to access it. For phones on the same Wi-Fi, follow the trusted HTTPS configuration in the linked Team Setup guide. The [Android preview client](android-preview/) also connects to an already configured Team HTTPS server; it does not host a company.
 
 Staff join via one-time private invitations from **Settings → Manage staff**. Choose a role template or create a custom role. Use **Accountant** to review financial reports, ledgers and stock valuation without write access. The owner controls book edits, payment destination, invitations and backup. One company per server is supported.
 
@@ -57,7 +57,7 @@ cp rust-core/target/wasm32-unknown-unknown/release/shopx_money.wasm dist/shopx-m
 | Planning | Cost-centre allocations, budget versus actual by ledger or group, and separate scenarios with optional promotion to the live books |
 | Bank | Review a CSV before import, skip duplicates, then match a posted non-cash payment. This is a view-only statement workflow |
 | WhatsApp | Local reply commands and drafts that the operator can choose to share |
-| Privacy | Separate browser-local companies, local exports, optional encrypted Google Drive backups, and module visibility previews |
+| Privacy | Private server data, owner-only backup exports, passphrase-protected copies, and named staff permissions |
 | Devices | Responsive views with desktop and mobile navigation, glass or solid appearance, and the browser's print and install workflows |
 
 ## Accounting workflow
@@ -67,15 +67,14 @@ cp rust-core/target/wasm32-unknown-unknown/release/shopx_money.wasm dist/shopx-m
 3. In **Planning**, compare income or expense budgets to postings. Scenario vouchers affect the selected projection only until you explicitly post them.
 4. From **Reports** or **Accounting**, open a ledger and trace individual postings to source receipts, purchase bills, or vouchers. Use **Close review** to check control balances and cash movement before applying the date lock in Settings.
 
-## Optional encrypted Google Drive backup
+## Encrypted local and Google Drive backups
 
-Enable the Google Drive API for a Google Cloud project. Create an OAuth 2.0 **Web application** client and put the exact ShopX HTTPS origin under **Authorized JavaScript origins**. If your Google OAuth app is in testing, add the participating Google accounts as test users. Paste the public client ID into **Settings → Google Drive backups**. ShopX needs no OAuth client secret. The Google connection is separate from using ShopX and the token expires in memory.
+In **Settings → Encrypted backup**, set a separate passphrase and download a data-only JSON file. Team encrypts it in the owner’s browser with AES-256-GCM, a fresh salt and IV, and PBKDF2-SHA-256. The passphrase is never sent to the Team server or Google. Keep it separate from the file; there is no recovery if it is lost.
 
-ShopX asks only for the `drive.file` scope. Backups contain an AES-256-GCM encrypted company snapshot with a fresh salt and IV, keyed locally using PBKDF2-SHA-256. The backup and restore passphrase and its plaintext records are kept on the device. Do not lose the passphrase. Drive restores create a separate company and leave existing books available.
-
+Keep the file in protected local storage or choose **Google Drive option** for instructions to manually upload the encrypted file. To recover, download it and open **Settings → Import backup** on a separate, empty Team installation. Unlock it in the browser, check the company and record counts, then confirm. No Google account, automatic upload, or live sync is built into Team. The running SQLite database is not encrypted by this export. Use an encrypted host volume and see the [server backup guide](docs/Team-Setup.md#5-protect-the-server-and-recover).
 
 ## Scope
 
-The public URL delivers code only. Export a local copy or use optional encrypted Drive backups to recover or transfer a company between devices. Role previews configure the interface and do not isolate users sharing one browser profile. Live banking and automated WhatsApp replies require external provider configuration. Indian statutory GST filings, e-invoicing, payroll, manufacturing and full TallyPrime parity are beyond this edition. Tax fields and printed records are for internal accounting.
+The separate Solo preview delivers code only. Team staff use the owner’s running Team host and cannot open Team records offline. Team backups are data-only and can only be recovered into an empty Team company. Live banking and automated WhatsApp replies require external provider configuration. Indian statutory GST filings, e-invoicing, payroll, manufacturing and full TallyPrime parity are beyond this edition. Tax fields and printed records are for internal accounting.
 
 The original ShopX implementation is available under **MIT OR Apache-2.0**. See `dist/MIT.txt` and `dist/Apache-2.0.txt`.

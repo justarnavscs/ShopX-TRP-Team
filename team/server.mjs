@@ -162,6 +162,10 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
     return {workspace:{...dataFor(s,u,access),teamUpiEnabled:upi.enabled(access)},access:{...access,alerts:alertsFor(s,access)},company:{id:'team',sample:false},companies:[{id:'team',name:s.store.name}]};
   }
   const mustOwner=u=>{if(!u||u.role!=='owner') bad(403,'Only the owner can do this.');};
+  const businessKeys=Object.keys(migrate(blank()));
+  // Snapshot only the business workspace: never include authentication, invitations,
+  // merchant configuration, session state, or the host database itself.
+  const dataBackup=s=>Object.fromEntries(businessKeys.map(key=>[key,s[key]]));
   const allow=(u,type,payload)=>{
     if(u.role==='owner')return;
     const a=accessOf(u), permission={sale:'sell',product:'products',archive:'products',stock:'stock'}[type];
@@ -257,6 +261,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       const user=userOf(req);
       if(!user) bad(401,'Sign in to your ShopX team.');
       if(method==='GET'&&p==='/api/workspace') return json(res,200,snapshot(read(),user));
+      if(method==='GET'&&p==='/api/team/backup'){mustOwner(user);return json(res,200,{workspace:dataBackup(read())});}
       if(method==='GET'&&p==='/api/team/customers/template'){
         mustOwner(user);
         res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="shopx-new-customers-template.csv"'}).end(CUSTOMER_TEMPLATE);
@@ -361,7 +366,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
         mustOwner(user);
         const current=read();
         if(current.rev!==0||get('SELECT 1 FROM receipts LIMIT 1')) bad(409,'Restore a backup only before entering any shared-company records.');
-        const next=valid(migrate(structuredClone(v.workspace)));
+        const next=dataBackup(valid(migrate(structuredClone(v.workspace))));
         if(next.demo||next.invoices.some(b=>b.demo)) bad(422,'Choose a backup from a real company.');
         saleReferences(next);
         next.rev=current.rev+1;next.members=[];save(next);return json(res,200,snapshot(next,user));

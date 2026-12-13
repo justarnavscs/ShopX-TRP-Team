@@ -19,7 +19,7 @@
 - **UPI:** Use your own approved merchant VPA. Confirm the QR shows the intended merchant and exact amount in the payment app before paying. Confirm the merchant account actually received the money before recording it in ShopX. No live UPI transfer is part of the automated suite.
 - **Camera and receipt:** Try the specific phone, camera and browser, and your configured scanner. Verify the exact printer, paper width and operating-system print dialog. Do not infer support from a desktop print preview or from the reference video.
 - **Imports:** Try a CSV with one invalid row, a duplicate barcode, and a repeat sales reference. Verify a blocked import posts nothing, a confirmed catalogue import starts at zero stock, and an exact sales replay does not issue a second receipt.
-- **Recovery:** Make a data-only export and a protected full backup. Restore to a separate test host and compare receipt count, stock, trial balance and staff activity. Never practice over the live database.
+- **Recovery:** Make an encrypted data-only export and a protected full backup. Confirm an incorrect passphrase changes nothing. Restore the encrypted company snapshot into a separate empty test host, then compare receipt count, stock and trial balance. Staff accounts are not included in the encrypted data-only restore. Never practice over the live database.
 - **Operations:** Decide who will maintain the server and certificates, apply security updates, monitor disk space and verify backups. Keep your original records until you have verified migration.
 
 The test suite reduces known regressions; it is not a claim that the software has no bugs or an independent production security audit.

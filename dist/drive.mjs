@@ -3,8 +3,11 @@ const scope='https://www.googleapis.com/auth/drive.file';
 const gis='https://accounts.google.com/gsi/client';
 const api='https://www.googleapis.com';
 const marker='shopx-trp-encrypted-v1';
-const format='shopx-drive-backup-v1';
-const bytesLimit=20_000_000;
+export const encryptedBackupFormat='shopx-drive-backup-v1';
+export const encryptedBackupFileLimit=27_000_000;
+export const plainBackupFileLimit=20_000_000;
+const format=encryptedBackupFormat;
+const bytesLimit=plainBackupFileLimit;
 const timeout=30_000;
 export const driveClientIdKey='shopx-drive-client-id';
 export const validClientId=id=>/^[a-z0-9-]+\.apps\.googleusercontent\.com$/i.test(id);
@@ -25,7 +28,7 @@ async function derive(pass,salt) {
 }
 export async function sealBackup(workspace,pass) {
   const clear=encoder.encode(JSON.stringify(workspace));
-  if (clear.length>bytesLimit) throw new Error('This company exceeds the 20 MB Google Drive backup limit.');
+  if (clear.length>bytesLimit) throw new Error('This company exceeds the 20 MB backup limit.');
   const salt=rnd(16), iv=rnd(12);
   const key=await derive(pass,salt);
   const encrypted=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:encoder.encode(format)},key,clear));
@@ -33,10 +36,10 @@ export async function sealBackup(workspace,pass) {
 }
 export async function unsealBackup(raw,pass) {
   let envelope;
-  try { envelope=JSON.parse(raw); } catch { throw new Error('This file is not a ShopX Drive backup.'); }
+  try { envelope=JSON.parse(raw); } catch { throw new Error('This file is not a ShopX encrypted backup.'); }
   const {format:version,salt,iv,data}=envelope??{};
   if (version!==format||typeof salt!=='string'||salt.length!==24||typeof iv!=='string'||iv.length!==16||
-      typeof data!=='string'||data.length>Math.ceil((bytesLimit+16)/3)*4) throw new Error('This file is not a supported ShopX Drive backup.');
+      typeof data!=='string'||data.length>Math.ceil((bytesLimit+16)/3)*4) throw new Error('This file is not a supported ShopX encrypted backup.');
   const key=await derive(pass,from64(salt));
   try {
     const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:from64(iv),additionalData:encoder.encode(format)},key,from64(data));
