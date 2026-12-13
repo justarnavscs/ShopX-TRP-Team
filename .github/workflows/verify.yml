@@ -33,6 +33,7 @@ jobs:
           node-version: '24'
       - run: npm ci --ignore-scripts
       - run: npx playwright install --with-deps chromium
+      - run: sudo apt-get install -y libnss3-tools
       - run: npm run test:browser
       - run: cargo test --locked --manifest-path rust-core/Cargo.toml
       - run: node --check dist/app.mjs && node --check dist/sw.js && node --check dist/team-client.mjs && node --check team/server.mjs
