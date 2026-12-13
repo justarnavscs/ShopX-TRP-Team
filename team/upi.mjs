@@ -19,13 +19,7 @@ function quoteTotal(s,v){
   catch(error){bad(422,error.message);}
 }
 
-export function setupUpi(db,{get,run}) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS upi_profile (id INTEGER PRIMARY KEY CHECK(id=1), vpa TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS upi_quotes (id TEXT PRIMARY KEY, actor TEXT NOT NULL REFERENCES users(id), request TEXT NOT NULL, vpa TEXT NOT NULL, paise INTEGER NOT NULL, expires INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS upi_quotes_expiry ON upi_quotes(expires);
-    CREATE INDEX IF NOT EXISTS upi_quotes_actor ON upi_quotes(actor);
-  `);
+export function setupUpi({get,run}) {
   const vpa=()=>get('SELECT vpa FROM upi_profile WHERE id=1')?.vpa||'';
   return {
     profile(){return {vpa:vpa()};},
