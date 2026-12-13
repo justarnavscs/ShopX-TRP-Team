@@ -1,17 +1,21 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 export const shared=!!document.querySelector('meta[name="shopx-mode"][content="team"]');
-const rawJoin=shared&&location.hash.startsWith('#join=')?location.hash.slice(6):'';
-let joinCode=/^[\w-]{43}$/.test(rawJoin)?rawJoin:'';
-if(rawJoin)history.replaceState(null,'',location.pathname);
+function takeTeamInvite(){
+  if(!shared||!location.hash.startsWith('#join='))return null;
+  const code=location.hash.slice(6);
+  history.replaceState(null,'',location.pathname+location.search);
+  return /^[\w-]{43}$/.test(code)?code:'';
+}
+let joinCode=takeTeamInvite()??'';
 export async function teamRequest(path,body){
   const response=await fetch(path,{credentials:'same-origin',cache:'no-store',...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body})});
   const result=await response.json();
   if(!response.ok)throw Object.assign(new Error(result.error||'ShopX could not finish this request.'),{status:response.status});
   return result;
 }
-export function teamAuth($,escape,refresh){
+export function teamAuth($,escape,refresh,hasSession){
   let rendering=false;
-  return async function show(){
+  async function show(){
     if(rendering)return;
     rendering=true;
     try {
@@ -45,5 +49,14 @@ export function teamAuth($,escape,refresh){
     }catch(error){
       $('content').innerHTML='<section class="page-heading"><div><h1>ShopX server unavailable</h1><p>'+escape(error.message)+'</p></div></section><button type="button" class="button" data-action="refresh">Try again</button>';
     }finally{rendering=false;}
-  };
+  }
+  // An invitation can be opened in a tab that already shows the same server.
+  // A fragment-only navigation does not load this module again.
+  window.addEventListener('hashchange',()=>{
+    const code=takeTeamInvite();
+    if(code===null||hasSession()||$('content').querySelector('[data-team-auth] [type=submit]:disabled'))return;
+    joinCode=code;
+    void show();
+  });
+  return show;
 }

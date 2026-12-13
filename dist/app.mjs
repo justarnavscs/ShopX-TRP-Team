@@ -122,7 +122,7 @@ const readOnlyBooks=()=>shared&&!access?.owner&&!!access?.flags?.includes('finan
 let teamRoles=[], pendingCatalogue=null;
 const permitted = route => requireThat(allowed(route),'This action is unavailable for your role.');
 const request=shared?teamRequest:localRequest;
-const openTeamAuth=shared?teamAuth($,esc,refresh):null;
+const openTeamAuth=shared?teamAuth($,esc,refresh,()=>!!access):null;
 async function refresh() {
   try {
     const response=await request('./api/workspace');
