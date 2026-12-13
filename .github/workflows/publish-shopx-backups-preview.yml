@@ -1,0 +1,57 @@
+name: Publish tested ShopX backup preview
+on:
+  push:
+    branches: [codex/publish-backups-preview-20261213]
+    paths: [.github/workflows/publish-shopx-backups-preview.yml]
+permissions: {}
+concurrency:
+  group: shopx-backup-preview-20261213
+  cancel-in-progress: false
+jobs:
+  preview:
+    if: github.repository == 'justarnavscs/ShopX-TRP-Team'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Verify, archive, and publish the reviewed checkout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: justarnavscs/ShopX-TRP-Team
+          SOURCE_SHA: fe84c4fc29097d0d0ca021a380dd40ec997e8bd0
+          RELEASE_TAG: v0.1.0-preview.2
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$SOURCE_SHA"
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json tagName >/dev/null 2>&1; then
+            gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json url,isPrerelease
+            exit 0
+          fi
+          source_dir="$(mktemp -d)"
+          git init -q "$source_dir"
+          git -C "$source_dir" fetch -q --depth=1 "https://github.com/$GH_REPO.git" "$SOURCE_SHA"
+          test "$(git -C "$source_dir" rev-parse FETCH_HEAD)" = "$SOURCE_SHA"
+          archive="$RUNNER_TEMP/ShopX-TRP-Team-v0.1.0-preview.2-portable.zip"
+          git -C "$source_dir" archive --format=zip --prefix='ShopX-TRP-Team-Portable/' --output="$archive" "$SOURCE_SHA" dist team start-team.cmd start-team.command start-team.sh README.md docs package.json
+          unpack="$(mktemp -d)"
+          unzip -q "$archive" -d "$unpack"
+          test -s "$archive"
+          (cd "$unpack/ShopX-TRP-Team-Portable" && SHOPX_DATA="$RUNNER_TEMP/shopx-team-package-check" node team/server.mjs --check)
+          err=$(mktemp)
+          if actual=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>"$err"); then
+            test "$actual" = "$SOURCE_SHA"
+          else
+            grep -q "HTTP 404" "$err" || { cat "$err" >&2; exit 1; }
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$SOURCE_SHA" --silent
+          fi
+          gh release create "$RELEASE_TAG" "$archive" --repo "$GH_REPO" --verify-tag --prerelease --title 'ShopX TRP Team 0.1.0 Backup Preview' --notes-file - <<'NOTES'
+          - Company records remain in SQLite on the host. The owner can download a passphrase-encrypted company backup and review a restore to an empty host.
+          - Optional Google Drive: manually upload the encrypted backup file. There's no automatic sync, Google sign-in, or live SQLite encryption.
+          - The portable ZIP runs with Node.js 24 on Windows, macOS, and Linux. See the [Team setup guide](https://github.com/justarnavscs/ShopX-TRP-Team/blob/main/docs/Team-Setup.md).
+          - Android source and build steps are included in the source code. No production APK, signing key, or hosted Team server is provided.
+          NOTES
