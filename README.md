@@ -1,13 +1,19 @@
 # ShopX TRP Team Edition
 
-Self-hosted retail workspace for billing, stock, purchases and bookkeeping. One company database is shared by the owner and invited staff. No ChatGPT or Google sign-in is required. The original account-free browser app remains separate.
+Self-hosted retail workspace for billing, stock, purchases and bookkeeping. One company database is shared by the owner and invited staff. No ChatGPT or Google sign-in is required.
 
-- [Team Edition: install, invite staff, migrate and back up](docs/Team-Setup.md)
+## Choose your edition
+
+- **Team · Multiple staff on one company.** This is the self-hosted edition. [Quick start](#start-on-a-computer) · [Full setup guide](docs/Team-Setup.md)
+- **Solo · One operator on one device.** Use the separate browser app without staff accounts or a shared server. [Solo repository and quick start](https://github.com/justarnavscs/ShopX-TRP#choose-your-edition)
+
+The editions do not sync with each other.
+
 - [Features and staff permissions](docs/Feature-Reference.md)
 - [Roadmap](docs/Feature-Roadmap.md) and [physical stock counts](docs/Physical-Count.md)
 - [Bulk inventory CSV](docs/Bulk-Product-Import.md), [new customers CSV](docs/Bulk-Customer-Import.md) and [paid-sales transfer CSV](docs/Sales-Transfer.md)
 - [Production release checklist](docs/Release-Checklist.md)
-- [Full user guide for the account-free version](docs/User-Guide-Account-Free.md)
+- [Solo user guide](docs/User-Guide-Account-Free.md)
 
 - [Customer Khata and reminder drafts](docs/KHATA.md)
 - [Receipt printing and PDF](docs/Receipt-Printing.md)
@@ -26,9 +32,9 @@ Open the exact address printed in the terminal, normally `http://127.0.0.1:8787/
 
 Staff join via one-time private invitations from **Settings → Manage staff**. Choose a role template or create a custom role. Use **Accountant** to review financial reports, ledgers and stock valuation without write access. The owner controls book edits, payment destination, invitations and backup. One company per server is supported.
 
-## Run the account-free edition and verify
+## Verify and build
 
-Use Node.js 24 or newer for the automated checks. Run `node --test test/*.test.mjs`. To open the UI locally, run `python3 -m http.server 8000 --directory dist` and open `http://localhost:8000/`. For the account-free edition only, serve the contents of `dist/` over HTTPS. Static hosting does not run the Team Edition API. Supported browsers can install it as a web app. Offline use becomes available after the first successful asset cache.
+Use Node.js 24 LTS and run `npm test` for the automated checks. Start Team Edition using the instructions above; serving `dist/` by itself does not run the Team server or its shared database.
 
 The Rust engine is included as `dist/shopx-money.wasm`. Rebuild it with:
 
