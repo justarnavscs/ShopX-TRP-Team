@@ -9,7 +9,7 @@ import {counterView} from './counter-ui.mjs';
 import {matchCode,validProductPhoto,productThumbnail} from './counter.mjs';
 import {amountDue,aging,report,migrate} from './erp.mjs';
 import {valid as validateWorkspace} from './operations.mjs';
-import {drive,loadIdentity,connectDrive,disconnectDrive,driveConnected,driveClientIdKey,validClientId,sealBackup,unsealBackup} from './drive.mjs';
+import {drive,loadIdentity,connectDrive,disconnectDrive,driveConnected,driveClientIdKey,validClientId,sealBackup,unsealBackup,encryptedBackupFormat,encryptedBackupFileLimit,plainBackupFileLimit} from './drive.mjs';
 import {ledgerIndex,ledgerName,centreName} from './books.mjs';
 import {customerKhata,khataDraft,khataMoney,khataStatus} from './khata.mjs';
 import {booksUi} from './books-ui.mjs';
@@ -194,7 +194,7 @@ function openDialog(label,html) {
   if (!dialog.open) dialog.showModal();
 }
 function closeDialog() { if (dialog.open) dialog.close(); }
-dialog.addEventListener('close',()=>{ if (!dialog.open) {counterScanner.closed();delete document.body.dataset.shopxRoll;$('dialog-body').replaceChildren();} });
+dialog.addEventListener('close',()=>{ if (!dialog.open) {pendingEncryptedBackup=null;pendingBackup=null;counterScanner.closed();delete document.body.dataset.shopxRoll;$('dialog-body').replaceChildren();} });
 function resetPrintFormat(){
   delete document.body.dataset.shopxRoll;
   delete document.body.dataset.shopxPaper;
@@ -562,11 +562,13 @@ function settings() {
     (shared&&access?.owner?panel(panelHead('Customer directory','Add customers in bulk without changing existing parties or balances.',button('Import new customers','customer-import'))):'')+
     panel(panelHead('Backups and migration')+
       (shared?
-        notice('Download a plain JSON backup and keep it protected. An existing backup can only be loaded before entering shared-company records.')+
-        '<div class="layout-gap">'+button('Download backup','backup',{icon:'download'})+'</div>'+
-        '<div class="layout-gap">'+panelHead('Import backup','Restore an exported ShopX company JSON.')+
+        notice('Keep an encrypted company backup on another device or manually upload it to Google Drive. ShopX Team does not sign in to Google or sync records.')+
+        '<div class="layout-gap">'+actions([button('Encrypted backup','team-encrypted-backup',{kind:'primary',icon:'download'}),button('Google Drive option','team-backup-drive')])+'</div>'+
+        '<div class="layout-gap"><details><summary>Plain JSON export</summary>'+notice('This file is not encrypted. Keep it in protected local storage and do not upload it to Drive.')+
+        button('Download backup','backup',{icon:'download'})+'</details></div>'+
+        '<div class="layout-gap">'+panelHead('Import backup','Restore a plain or encrypted ShopX company backup.')+
         (state.rev===0?form('restore',field('ShopX backup file',input('backup',{type:'file',required:true,extra:'accept=".json,application/json"'}),
-          'This replaces only the empty shared company.'),'Review backup'):
+          'You can restore only to an empty shared company. An encrypted file needs its passphrase.'),'Review backup'):
           notice('This company already has saved changes. To restore without overwriting it, run a new ShopX server with a separate data folder and import there.'))+'</div>'
         :
       notice('Download a local copy or encrypt a backup before sending it to Google Drive.')+
@@ -590,7 +592,7 @@ function settings() {
 }
 function privacy() {
   if(shared)return title('Privacy policy','How ShopX Team Edition uses company information.')+
-    panel('<div class="prose"><h2>Server storage</h2><p>Company records are stored in SQLite on the machine running ShopX. Email and hashed passwords are kept on that server. The owner can export company records and manage staff access.</p><h2>Barcode camera</h2><p>Camera use starts only on request. Video and barcode decoding stay on this device; only saved business data is sent to the ShopX server.</p><h2>Access</h2><p>Cashiers can make paid sales and view their own receipts. The owner controls invitations and can revoke active sessions. Team data is not available offline. Do not share the server folder or private keys.</p><h2>Exports</h2><p>Downloads can contain personal financial information. Keep them in protected storage. Team Edition does not upload company data to Google or send automated WhatsApp messages.</p></div>');
+    panel('<div class="prose"><h2>Server storage</h2><p>Company records are stored in SQLite on the machine running ShopX. Email and hashed passwords are kept on that server. The owner can export company records and manage staff access.</p><h2>Barcode camera</h2><p>Camera use starts only on request. Video and barcode decoding stay on this device; only saved business data is sent to the ShopX server.</p><h2>Access</h2><p>Cashiers can make paid sales and view their own receipts. The owner controls invitations and can revoke active sessions. Team data is not available offline. Do not share the server folder or private keys.</p><h2>Exports</h2><p>Downloads can contain personal financial information. Save an encrypted backup before making a copy outside the host, and keep its passphrase separate. The owner can manually put the encrypted file in Google Drive. Team Edition does not connect to Google, sync company records, or send automated WhatsApp messages.</p></div>');
   return title('Privacy policy','How ShopX uses information on this device.')+panel('<div class="prose">'+
     '<h2>Storage</h2><p>ShopX keeps company details, parties, stock, orders, ledgers, receipts, bank statements and audit history in this browser’s IndexedDB. The hosted app serves the application files. It does not receive your accounting records.</p>'+
     '<h2>Access</h2><p>There is no account sign-in. Profiles on the same device keep separate browser databases. Anyone who can open this browser profile can use the records. Role previews are intended for configuring the interface.</p>'+
@@ -1239,23 +1241,66 @@ const formHandlers = {
     await activateCompany();
     toast('Drive backup restored as a separate company.');
   },
-  async restore(data) {
+  async 'team-encrypted-save'(data,element) {
+    teamBackupAllowed();
+    requireThat(data.pass===data.confirm,'The two passphrases do not match.');
+    const {workspace}=await teamRequest('./api/team/backup');
+    const sealed=await sealBackup(workspace,data.pass);
+    if(!element.isConnected||!dialog.open)return;
+    teamBackupAllowed();
+    download('shopx-team-encrypted-'+today()+'.json',sealed,'application/json');
+    return 'Encrypted company backup downloaded.';
+  },
+  async 'team-encrypted-open'(data,element) {
+    teamBackupAllowed();
+    const raw=pendingEncryptedBackup;
+    requireThat(raw,'Choose the encrypted backup file again.');
+    const imported=await unsealBackup(raw,data.pass);
+    if(!dialog.open||!element.isConnected||pendingEncryptedBackup!==raw)return;
+    pendingEncryptedBackup=null;
+    teamBackupAllowed();
+    reviewBackup(imported);
+  },
+  async restore(data,element) {
     permitted('settings');
-    requireThat(data.backup?.size>0&&data.backup.size<=20_000_000,'Choose a nonempty ShopX JSON backup under 20 MB.');
+    if(shared)teamBackupAllowed();
+    const limit=shared?encryptedBackupFileLimit:plainBackupFileLimit;
+    requireThat(data.backup?.size>0&&data.backup.size<=limit,'Choose a nonempty ShopX JSON backup within the file size limit.');
+    const raw=await data.backup.text();
+    if(!element.isConnected)return;
+    pendingBackup=null;
+    pendingEncryptedBackup=null;
     let imported;
-    try {
-      imported=validateBackup(JSON.parse(await data.backup.text()));
-      if(shared)imported=validateWorkspace(migrate(imported));
-    } catch { throw new Error('This file is not a valid ShopX backup. The workspace was preserved.'); }
-    requireThat(!imported.demo,'Choose a backup from a live store.');
-    openDialog(shared?'Load company backup':'Confirm workspace import',
-      notice(esc(imported.store.name)+' · '+qty(imported.products.length)+' products · '+qty(imported.invoices.length)+' receipts'+
-        (shared?' · '+qty(imported.journal.length)+' journal entries. Staff accounts and UPI settings aren’t part of this backup. This replaces the empty team company.':'. This opens as a new company.'))+
-      '<p class="notice error" data-error role="alert"></p><div class="layout-gap">'+button('Import this backup','restore-confirm',{kind:'primary'})+'</div>');
-    pendingBackup=imported;
+    try {imported=JSON.parse(raw);}
+    catch {throw new Error('This file is not a valid ShopX backup. The workspace was preserved.');}
+    if(shared&&imported?.format===encryptedBackupFormat){
+      requireThat(globalThis.crypto?.subtle,'Use a trusted HTTPS address, or open ShopX on the host using its loopback address.');
+      pendingEncryptedBackup=raw;
+      openDialog('Unlock company backup',notice('Unlock this file here. Your passphrase does not go to the server or Google. Review the company details before restoring.')+
+        form('team-encrypted-open',field('Backup passphrase',input('pass',{type:'password',required:true,max:256,extra:'minlength="12" autocomplete="current-password"'})),'Unlock and review'));
+      return;
+    }
+    requireThat(data.backup.size<=plainBackupFileLimit,'Choose a plain JSON backup under 20 MB.');
+    reviewBackup(imported);
   }
 };
-let pendingBackup=null, pendingClose='';
+let pendingBackup=null, pendingEncryptedBackup=null, pendingClose='';
+function teamBackupAllowed() {
+  requireThat(shared&&access?.owner&&!role&&!storageError,'Only the owner of a connected Team workspace can manage these backups.');
+}
+function reviewBackup(imported) {
+  try {
+    imported=validateBackup(imported);
+    if(shared)imported=validateWorkspace(migrate(imported));
+  } catch { throw new Error('This file is not a valid ShopX backup. The workspace was preserved.'); }
+  requireThat(!imported.demo,'Choose a backup from a live store.');
+  openDialog(shared?'Load company backup':'Confirm workspace import',
+    notice(esc(imported.store.name)+' · '+qty(imported.products.length)+' products · '+qty(imported.invoices.length)+' receipts'+
+      (shared?' · '+qty(imported.journal.length)+' journal entries. Staff accounts and UPI settings aren’t part of this backup. This replaces the empty team company.':'. This opens as a new company.'))+
+    errorBox+'<div class="layout-gap">'+button('Import this backup','restore-confirm',{kind:'primary'})+'</div>');
+  pendingBackup=imported;
+}
+
 function purchaseInput(el) {
   return [...el.querySelectorAll('#purchase-lines fieldset')].map(line=>{
     const values=Object.fromEntries([...line.querySelectorAll('input,select')].map(el=>[el.name,el.value]));
@@ -1646,10 +1691,26 @@ const uiActions = {
     csv('shopx-receipts.csv',[['receipt','date','customer','status','subtotal INR','tax INR','total INR','balance INR'],
       ...receiptsForReport().map(b=>[b.id,b.date,b.customer,billStatus(b),b.net/100,b.tax/100,b.total/100,b.voided?'':outstanding(b)/100])]);
   },
+  'team-encrypted-backup'() {
+    teamBackupAllowed();
+    requireThat(globalThis.crypto?.subtle,'Use a trusted HTTPS address, or open ShopX on the host using its loopback address.');
+    openDialog('Encrypted company backup',notice('The file is encrypted in this browser. It includes company records, not staff accounts, sessions or merchant settings. Keep the passphrase somewhere separate from the file. If you lose it, ShopX cannot unlock the backup.')+
+      form('team-encrypted-save',panelGrid([
+        field('Backup passphrase',input('pass',{type:'password',required:true,max:256,extra:'minlength="12" autocomplete="new-password"'})),
+        field('Confirm passphrase',input('confirm',{type:'password',required:true,max:256,extra:'minlength="12" autocomplete="new-password"'}))
+      ]),'Download encrypted backup'));
+  },
+  'team-backup-drive'() {
+    teamBackupAllowed();
+    openDialog('Store an encrypted backup in Google Drive',
+      notice('Download an encrypted backup below, then open Google Drive separately and upload only the encrypted JSON file. Keep its passphrase somewhere else. To recover, download the file from Drive and open it in Settings on a new, empty Team host. This is not live synchronisation.')+
+      button('Create encrypted backup','team-encrypted-backup',{kind:'primary',icon:'download'}));
+  },
   async backup() {
     permitted('settings');
     requireThat(!storageError,'The current workspace cannot be read for export.');
-    const current=shared?(await request('./api/workspace')).workspace:state;
+    if(shared)teamBackupAllowed();
+    const current=shared?(await teamRequest('./api/team/backup')).workspace:state;
     const snapshot={...current};
     delete snapshot.teamUpiEnabled;
     download('shopx-backup-'+today()+'.json',JSON.stringify(snapshot,null,2),'application/json');
@@ -1677,7 +1738,7 @@ const uiActions = {
   async 'restore-confirm'() {
     requireThat(pendingBackup,'Select the backup again.');
     permitted('settings');
-    if(shared)await teamRequest('./api/team/import',JSON.stringify({workspace:pendingBackup}));else await importCompany(pendingBackup);
+    if(shared){teamBackupAllowed();await teamRequest('./api/team/import',JSON.stringify({workspace:pendingBackup}));}else await importCompany(pendingBackup);
     pendingBackup=null;
     await activateCompany();
     toast(shared?'Company backup loaded.':'Backup restored as a separate company.');

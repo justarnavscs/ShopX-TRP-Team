@@ -480,3 +480,21 @@ test('shared split: cashier retries post once, UPI stays separate, only owners c
   assert.equal(bill.total-bill.payments[0].amount,501);
   assert.equal((await command(owner,'payment',{id:bill.id,...card},4)).status,200);
 });
+
+
+test('only the owner can export a data-only Team backup, without credentials or merchant configuration',async t=>{
+  const f=await fixture(t);await f.setup();
+  const {owner,outsider}=f,staff=f.browser(),email='backup-staff@example.test';
+  assert.equal((await outsider('/api/team/backup')).status,401);
+  const code=await f.invite(email);
+  assert.equal((await staff('/api/auth/join',{email,password:pass,code})).status,200);
+  assert.equal((await staff('/api/team/backup')).status,403);
+  assert.equal((await owner('/api/team/upi-profile',{vpa:'test-team@bank'})).status,200);
+  const response=await owner('/api/team/backup');
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get('cache-control'),'no-store');
+  assert.deepEqual(Object.keys(response.body.workspace).sort(),Object.keys(migrate(blank())).sort());
+  assert.deepEqual(Object.keys(response.body),['workspace']);
+  assert.equal(response.body.workspace.store.name,'Fixture Store');
+  assert.doesNotMatch(JSON.stringify(response.body),/test-team@bank|owner@example[.]test|backup-staff@example[.]test|scrypt-v2/);
+});
