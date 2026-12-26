@@ -78,3 +78,5 @@ Keep the file in protected local storage or choose **Google Drive option** for i
 The separate Solo preview delivers code only. Team staff use the owner’s running Team host and cannot open Team records offline. Team backups are data-only and can only be recovered into an empty Team company. Live banking and automated WhatsApp replies require external provider configuration. Indian statutory GST filings, e-invoicing, payroll, manufacturing and full TallyPrime parity are beyond this edition. Tax fields and printed records are for internal accounting.
 
 The original ShopX implementation is available under **MIT OR Apache-2.0**. See `dist/MIT.txt` and `dist/Apache-2.0.txt`.
+
+Project updates: [The Studio ArnX on Instagram](https://www.instagram.com/thestudioarnx/).
