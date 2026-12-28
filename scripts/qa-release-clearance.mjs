@@ -8,6 +8,7 @@ const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 const TAG = /^v\d+\.\d+\.\d+$/;
 const categories = ['accounting-integrity','security-and-isolation','backup-and-clean-restoration','offline-and-failure-recovery','migration','desktop-ux-accessibility-print','windows-install-and-signing','macos-install-and-signing','linux-install','android-install-and-signing','update-and-rollback','release-notes-and-recovery-guide'];
+const MAX_ASSET_BYTES=1024**3, MAX_TOTAL_BYTES=2*1024**3, MAX_MANIFEST_BYTES=64*1024;
 const suffixes = ['.exe','.dmg','.deb','.AppImage','.apk'];
 const must = (x,m) => { if (!x) throw new Error(m); };
 const id = x => Number.isSafeInteger(x) && x > 0;
@@ -26,6 +27,8 @@ export function validateReceipt(r, repo) {
     must(matches.length===1 && matches[0].status==='pass' && typeof matches[0].reference==='string' && /^https:\/\/github\.com\/justarnavscs\/ShopX-TRP(?:-Team)?\/(?:actions\/runs\/\d+|issues\/\d+#issuecomment-\d+|pull\/\d+#(?:issuecomment-|pullrequestreview-)\d+)$/.test(matches[0].reference),'Missing evidence: '+category);
   }
   must(Array.isArray(r.assets) && r.assets.length>=suffixes.length+1 && r.assets.length<=100,'Incomplete assets');
+  must(r.assets.every(a=>Number.isSafeInteger(a.size) && a.size<=MAX_ASSET_BYTES) && r.assets.reduce((n,a)=>n+a.size,0)<=MAX_TOTAL_BYTES,'Asset download size limit exceeded');
+  must(r.assets.find(a=>a.name==='SHA256SUMS.txt')?.size<=MAX_MANIFEST_BYTES,'Manifest size limit exceeded');
   const edition = repo.endsWith('-Team') ? 'Team' : 'Solo';
   const names = new Set();
   for (const asset of r.assets) {
@@ -53,10 +56,44 @@ export function validateRemote(r, repo, receiptHash, release, assets, tag, ances
   must(comment.body?.trim()=== 'APPROVE SHOPX RELEASE '+repo+' '+receiptHash,'Owner approval does not match this exact receipt');
 }
 
+export async function verifyBytes(body, asset, collect=false) {
+  must(body && asset.size<=MAX_ASSET_BYTES && (!collect || asset.size<=MAX_MANIFEST_BYTES),'Missing stream or excessive size');
+  const h=createHash('sha256'), chunks=[]; let size=0;
+  for await(const chunk of body) {
+    size+=chunk.byteLength; must(size<=asset.size,'Downloaded asset larger than approved size');
+    h.update(chunk); if(collect) chunks.push(Buffer.from(chunk));
+  }
+  must(size===asset.size && 'sha256:'+h.digest('hex')===asset.digest,'Downloaded asset checksum or size mismatch: '+asset.name);
+  return collect ? Buffer.concat(chunks).toString('utf8') : undefined;
+}
+export function verifyManifest(raw, assets) {
+  const expected=new Map(assets.filter(a=>a.name!=='SHA256SUMS.txt').map(a=>[a.name,a.digest]));
+  const seen=new Set();
+  for(const line of raw.split(/\r?\n/)) {
+    if(!line) continue;
+    const m=/^([a-f0-9]{64}) [ *]([A-Za-z0-9_.-]{1,180})$/.exec(line);
+    must(m && expected.has(m[2]) && !seen.has(m[2]) && expected.get(m[2])==='sha256:'+m[1],'Malformed, duplicate, unknown or mismatching manifest entry');
+    seen.add(m[2]);
+  }
+  must(seen.size===expected.size,'Incomplete SHA256SUMS.txt');
+}
+async function downloadAsset(repo, remote, approved, fetcher=fetch) {
+  must(id(remote.id) && process.env.GH_TOKEN,'Missing asset ID or read token');
+  const signal=AbortSignal.timeout(90000);
+  let res=await fetcher('https://api.github.com/repos/'+repo+'/releases/assets/'+remote.id,{headers:{Authorization:'Bearer '+process.env.GH_TOKEN,Accept:'application/octet-stream'},redirect:'manual',signal});
+  if([301,302,303,307,308].includes(res.status)) {
+    const target=new URL(res.headers.get('location'));
+    must(target.protocol==='https:' && !target.username && !target.password && !target.port && ['release-assets.githubusercontent.com','objects.githubusercontent.com','github-releases.githubusercontent.com'].includes(target.hostname),'Untrusted asset redirect');
+    await res.body?.cancel();
+    res=await fetcher(target,{redirect:'error',signal}); // never forward GitHub token
+  }
+  must(res.status===200 && !res.headers.get('content-type')?.includes('json'),'Asset binary download unavailable');
+  return verifyBytes(res.body,approved,approved.name==='SHA256SUMS.txt');
+}
 function api(repo,path) {
   return JSON.parse(execFileSync('gh',['api','--method','GET','repos/'+repo+'/'+path],{encoding:'utf8',maxBuffer:32*1024*1024,timeout:60000}));
 }
-function selfTest() {
+async function selfTest() {
   const repo='justarnavscs/ShopX-TRP', candidate='a'.repeat(40), digest='sha256:'+'b'.repeat(64);
   const r={schema:1,repository:repo,release_date:'2027-01-19',status:'approved',candidate_sha:candidate,other_edition_sha:'c'.repeat(40),tag:'v1.0.0',release_id:12,verify_run_id:34,approval_comment_id:56,evidence:categories.map(category=>({category,status:'pass',reference:'https://github.com/justarnavscs/ShopX-TRP/actions/runs/1'})),assets:[...suffixes.map(s=>({name:'ShopX-Solo-v1.0.0'+s,size:10,digest})),{name:'SHA256SUMS.txt',size:10,digest}]};
   const release={id:12,tag_name:r.tag,draft:true,prerelease:false,target_commitish:candidate};
@@ -70,9 +107,34 @@ function selfTest() {
   const remote=[release,assets,tag,ancestry,run,jobs,comment];
   const negatives=[[0,{...release,draft:false}],[1,assets.slice(1)],[1,[{...assets[0],digest:'sha256:'+'d'.repeat(64)},...assets.slice(1)]],[2,{sha:'d'.repeat(40)}],[3,{status:'diverged'}],[4,{...run,head_sha:'d'.repeat(40)}],[5,{...jobs,jobs:jobs.jobs.map((j,i)=>i?j:{...j,conclusion:'skipped'})}],[6,{...comment,body:'wrong'}]];
   for(const [i,value] of negatives){const x=remote.slice();x[i]=value;assert.throws(()=>validateRemote(r,repo,h,...x));}
-  console.log('PASS: one positive and 13 negative receipt/remote cases');
+  const data=Buffer.from('synthetic binary'), a={name:'ShopX-Solo-v1.0.0.exe',size:data.length,digest:'sha256:'+hash(data)};
+  const manifest=a.digest.slice(7)+'  '+a.name+'\n';
+  const bytes=(...chunks)=> (async function*(){for(const c of chunks)yield Buffer.from(c);})();
+  await verifyBytes(bytes(data.subarray(0,5),data.subarray(5)),a);
+  await assert.rejects(verifyBytes(bytes(Buffer.alloc(data.length)),a));
+  await assert.rejects(verifyBytes(bytes(data.subarray(1)),a));
+  await assert.rejects(verifyBytes(bytes(data,Buffer.from('x')),a));
+  verifyManifest(manifest,[a]);
+  for(const bad of [manifest+manifest,manifest.replace(a.name,'../'+a.name),manifest.replace(a.name,'unknown.exe'),manifest.replace(a.digest.slice(7),'0'.repeat(64)),'']) assert.throws(()=>verifyManifest(bad,[a]));
+  const prior=process.env.GH_TOKEN; process.env.GH_TOKEN='synthetic-test-token';
+  try {
+    let attempts=0;
+    await downloadAsset(repo,{id:123},a,async (url,opts)=>{
+      if(++attempts===1) {
+        assert.equal(opts.headers.Authorization,'Bearer synthetic-test-token');
+        return new Response(null,{status:302,headers:{location:'https://release-assets.githubusercontent.com/synthetic'}});
+      }
+      assert.equal(opts.headers,undefined);
+      assert.equal(opts.redirect,'error');
+      return new Response(data);
+    });
+    assert.equal(attempts,2);
+    await assert.rejects(downloadAsset(repo,{id:123},a,async()=>new Response(null,{status:302,headers:{location:'https://example.invalid/synthetic'}})));
+    await assert.rejects(downloadAsset(repo,{id:123},a,async()=>new Response('{}',{headers:{'content-type':'application/json'}})));
+  } finally { if(prior===undefined)delete process.env.GH_TOKEN;else process.env.GH_TOKEN=prior; }
+  console.log('PASS: receipt/remote, streamed hash, manifest and authenticated redirect self-tests');
 }
-if(process.argv.includes('--self-test')) selfTest();
+if(process.argv.includes('--self-test')) await selfTest();
 else {
   try {
     const repo=process.env.GITHUB_REPOSITORY;
@@ -90,6 +152,12 @@ else {
     const jobs=api(repo,'actions/runs/'+r.verify_run_id+'/jobs?per_page=100');
     const comment=api(repo,'issues/comments/'+r.approval_comment_id);
     validateRemote(r,repo,receiptHash,release,assets,tag,ancestry,run,jobs,comment);
+    let manifest;
+    for(const a of r.assets) {
+      const value=await downloadAsset(repo,assets.find(x=>x.name===a.name),a);
+      if(a.name==='SHA256SUMS.txt')manifest=value;
+    }
+    verifyManifest(manifest,r.assets);
     console.log('Verified draft clearance for '+ repo+' '+r.candidate_sha+' '+r.tag+'. No release published. Recheck both editions before manual promotion.');
   } catch(e) { console.error('BLOCKED: release clearance failed. '+e.message);process.exitCode=1; }
 }
