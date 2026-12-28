@@ -2,11 +2,11 @@
 import {createServer as http} from 'node:http';
 import {createServer as https} from 'node:https';
 import {createHash,randomBytes,randomUUID,scrypt,timingSafeEqual} from 'node:crypto';
-import {readFileSync,mkdirSync,statSync} from 'node:fs';
+import {readFileSync} from 'node:fs';
 import {resolve,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
-import {DatabaseSync} from 'node:sqlite';
+import {openTeamSqlite} from './sqlite-store.mjs';
 import {blank,PERMISSIONS,cashMovement,today,toCents} from '../dist/core.mjs';
 import {TEAM_TEMPLATES,cleanTeamPermissions,teamModules} from '../dist/team-roles.mjs';
 import {migrate} from '../dist/erp.mjs';
@@ -39,24 +39,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
   const url=new URL(origin);
   if (url.origin!==origin || url.protocol!==(tls?'https:':'http:') || (!tls&&!loopback(url.hostname))) throw new Error('Use the exact local HTTP or trusted HTTPS origin, with no trailing slash.');
   if (!tokenValid(setupCode)) throw new Error('Invalid owner setup code.');
-  mkdirSync(directory,{mode:0o700,recursive:true});
-  if(process.platform!=='win32'&&(statSync(directory).mode&0o077)) throw new Error('The data directory must be private to the operating-system account (chmod 700).');
-  const db=new DatabaseSync(join(directory,'shopx.sqlite'));
-  db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
-    CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','cashier')), active INTEGER NOT NULL DEFAULT 1);
-    CREATE UNIQUE INDEX IF NOT EXISTS only_owner ON users(role) WHERE role='owner';
-    CREATE TABLE IF NOT EXISTS invites (digest TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, expires INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, user TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, user TEXT NOT NULL REFERENCES users(id));
-    CREATE TABLE IF NOT EXISTS retries (user TEXT NOT NULL REFERENCES users(id), key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(user,key));
-    CREATE TABLE IF NOT EXISTS team_roles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, permissions TEXT NOT NULL, template INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS staff_roles (user TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL REFERENCES team_roles(id));
-    CREATE TABLE IF NOT EXISTS invite_roles (email TEXT PRIMARY KEY REFERENCES invites(email) ON DELETE CASCADE, role TEXT NOT NULL REFERENCES team_roles(id));
-    CREATE TABLE IF NOT EXISTS team_alert_settings (id INTEGER PRIMARY KEY CHECK(id=1), maximum INTEGER NOT NULL, opening INTEGER NOT NULL);`);
-  const get=(sql,...p)=>db.prepare(sql).get(...p);
-  const all=(sql,...p)=>db.prepare(sql).all(...p);
-  const run=(sql,...p)=>db.prepare(sql).run(...p);
+  const {get,all,run,inTx,close}=openTeamSqlite(directory);
   for(const r of TEAM_TEMPLATES) {
     if(get('SELECT 1 FROM team_roles WHERE id=?',r.id))continue;
     // Preserve pre-existing custom roles, including an older role named Accountant.
@@ -70,8 +53,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
   const selectedRole=(id)=>get('SELECT role FROM staff_roles WHERE user=?',id)?.role||'counter';
   const physicalCount=createPhysicalCount();
   const salesTransfer=createSalesTransfer();
-  const upi=setupUpi(db,{get,run});
-  const inTx=fn=>{db.exec('BEGIN IMMEDIATE');try{const out=fn();db.exec('COMMIT');return out;}catch(e){db.exec('ROLLBACK');throw e;}};
+  const upi=setupUpi({get,run});
   const initialized=()=>!!get("SELECT 1 FROM users WHERE role='owner'");
   const read=()=>migrate(JSON.parse(get('SELECT data FROM workspace WHERE id=1').data));
   const save=s=>{
@@ -423,7 +405,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
   }
   const server=tls?https(tls,handle):http(handle);
   server.requestTimeout=30_000;server.headersTimeout=10_000;server.maxHeadersCount=48;
-  server.on('close',()=>db.close());
+  server.on('close',close);
   return {server, initialized,setupCode};
 }
 
