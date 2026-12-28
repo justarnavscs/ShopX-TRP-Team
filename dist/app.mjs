@@ -129,6 +129,7 @@ async function refresh() {
     const response=await request('./api/workspace');
     if(shared&&!response.access.owner)stopFolder();
     if(shared&&access&&JSON.stringify(access.flags)!==JSON.stringify(response.access.flags)) {
+      recentScreens.length=0;
       closeDialog(); clearCart(); pendingWrite=null; pendingBackup=null; pendingCatalogue=null; expert.reset();
     }
     state=response.workspace; access=response.access; company=response.company; companyList=response.companies; storageError=''; teamLoginNeeded=false;
@@ -139,6 +140,7 @@ async function refresh() {
     }
     render();
   } catch (error) {
+    if([401,403].includes(error.status))recentScreens.length=0;
     if(shared&&[401,403].includes(error.status))stopFolder();
     if (shared&&error.status===401) {
       access=null; state={...blank(),members:[]}; clearCart(); pendingWrite=null; pendingBackup=null; pendingCatalogue=null; closeDialog();
@@ -239,6 +241,14 @@ $('quick-find-icon').innerHTML=icon('search');
 $('quick-find').addEventListener('click',openQuickFind);
 $('menu').addEventListener('click',()=>showNav(!$('sidebar').classList.contains('open')));
 $('scrim').addEventListener('click',()=>{showNav(false);$('menu').focus();});
+const recentScreens=[];
+function rememberScreen(page) {
+  if (!access || !allowed(page) || !links.some(([,items])=>items.some(([path])=>path===page))) return;
+  const existing=recentScreens.indexOf(page);
+  if(existing>=0)recentScreens.splice(existing,1);
+  recentScreens.unshift(page);
+  recentScreens.splice(5);
+}
 function paintNavigation(page) {
   $('navigation').innerHTML = links.map(([group,items])=>{
     const visible=items.filter(([route])=>allowed(route));
@@ -723,6 +733,7 @@ const pages={overview,pos,inventory,orders,accounting,bank,purchases:purchasesPa
 function render() {
   const page=route();
   paintNavigation(page);
+  rememberScreen(page);
   const roleBar=matchingRole()?'<div class="notice layout-gap">'+esc(matchingRole().name)+' role preview '+button('Exit preview','exit-role',{kind:'flat'})+'</div>':'';
   const warning=storageError?'<div class="notice error layout-gap" role="alert">'+esc(storageError)+'</div>':'';
   const needsAccess=!access&&!['privacy','about'].includes(page);
@@ -757,7 +768,13 @@ function quickLinks(term='') {
   const screens=[...links.flatMap(([,items])=>items),['privacy','Privacy policy','check'],['about','About ShopX','settings']]
     .filter(([path,name])=>allowed(path)&&matches(name))
     .map(([path,name,symbol])=>'<a class="button flat" href="#'+path+'">'+icon(symbol)+esc(name)+'</a>');
-  if(!needle)return screens.join('')||empty('No matching screens.');
+  if(!needle){
+    const recent=recentScreens.filter(path=>allowed(path))
+      .map(path=>links.flatMap(([,items])=>items).find(([key])=>key===path))
+      .filter(Boolean).map(([path,name,symbol])=>'<a class="button flat" href="#'+path+'">'+icon(symbol)+esc(name)+'</a>');
+    return (recent.length?'<p class="command-heading">Recently opened</p>'+recent.join('')+'<p class="command-heading">All screens</p>':'')+
+      (screens.join('')||empty('No matching screens.'));
+  }
   const records=[
     ...((allowed('ledger')?ledgerIndex(state):[]).filter(a=>matches(a.name)).map(a=>['ledger-open',a.id,'Ledger · '+a.name])),
     ...((allowed('vouchers')?state.vouchers:[]).filter(a=>matches(a.id)||matches(a.note)).map(a=>['view-voucher',a.id,'Voucher · '+a.id+' · '+a.note])),
@@ -769,7 +786,9 @@ function quickLinks(term='') {
 }
 function openQuickFind() {
   openDialog('Find in ShopX','<label class="field dialog-search"><span>Screen or record</span>'+
-    '<input type="search" id="command-search" placeholder="Search ledgers, vouchers, receipts…"></label><nav id="command-results" class="command-list" aria-label="Search results">'+quickLinks()+'</nav>');
+    '<input type="search" id="command-search" placeholder="Search ledgers, vouchers, receipts…" aria-describedby="command-help"></label>'+
+    '<p id="command-help" class="command-help">Use the arrow keys to move through results, Enter to open, or Esc to close.</p>'+
+    '<nav id="command-results" class="command-list" aria-label="Search results">'+quickLinks()+'</nav>');
   $('command-search').focus();
 }
 dialog.addEventListener('click',e=>{
@@ -1536,11 +1555,25 @@ document.addEventListener('keydown',e=>{
     }
     return;
   }
-  if (e.key==='/'&&!dialog.open&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.target.closest('input,textarea,select,[contenteditable]')) {
+  if (e.key==='/'&&access&&!e.isComposing&&!dialog.open&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.target.closest('input,textarea,select,[contenteditable]')) {
     e.preventDefault();
     openQuickFind();
   }
-  if (e.key==='Enter'&&e.target.id==='command-search') {
+  if (dialog.open && !e.isComposing && ['ArrowDown','ArrowUp','Home','End'].includes(e.key) &&
+    (e.target.id==='command-search'||e.target.closest('#command-results'))) {
+    const results=[...$('command-results').querySelectorAll('a[href],button:not(:disabled)')];
+    if (results.length && (e.target.id!=='command-search'||['ArrowDown','ArrowUp'].includes(e.key))) {
+      e.preventDefault();
+      const index=results.indexOf(document.activeElement);
+      if(e.key==='ArrowDown')results[index<0?0:Math.min(index+1,results.length-1)].focus();
+      else if(e.key==='ArrowUp') {
+        if(index<=0)$('command-search').focus();
+        else results[index-1].focus();
+      } else results[e.key==='Home'?0:results.length-1].focus();
+      return;
+    }
+  }
+  if (!e.isComposing&&e.key==='Enter'&&e.target.id==='command-search') {
     e.preventDefault();
     $('command-results').querySelector('a,button')?.click();
   }
@@ -1681,6 +1714,7 @@ const uiActions = {
   async 'team-signout'(){
     stopFolder();
     await teamRequest('./api/auth/logout','{}');
+    recentScreens.length=0;
     clearCart(); pendingWrite=null; pendingBackup=null; pendingCatalogue=null; access=null; teamLoginNeeded=true;
     closeDialog(); $('content').replaceChildren();
     location.replace(location.pathname);
@@ -1909,6 +1943,7 @@ function companyDialog() {
 }
 async function activateCompany() {
   stopFolder();
+  recentScreens.length=0;
   pendingWrite=null; role=''; clearCart(); closeDialog(); expert.reset(); reportPeriod={from:'',through:''};
   if (route()!=='overview') location.hash='overview';
   await refresh();
