@@ -132,3 +132,28 @@ export function createDriveApi(getToken,fetcher=globalThis.fetch) {
   };
 }
 export const drive=createDriveApi(()=>driveConnected()?token:'');
+
+// Verify the serialized snapshot without importing it into the active company.
+export async function verifiedBackup(workspace,pass,validate,remote=null) {
+  const expected=JSON.stringify(workspace);
+  const snapshot=JSON.parse(expected);
+  validate(snapshot);
+  if(snapshot.demo||snapshot.invoices.some(row=>row.demo))
+    throw new Error('Choose a live company for recovery backups.');
+  const sealed=await sealBackup(snapshot,pass);
+  let raw=sealed;
+  if(remote){
+    const saved=await remote.save(sealed);
+    try {
+      if(typeof saved?.id!=='string'||!saved.id)throw new Error('Missing Drive file ID.');
+      raw=await remote.download(saved.id);
+      if(raw!==sealed)throw new Error('Drive returned different contents.');
+    } catch(error) {
+      throw new Error('Drive upload could not be verified. Keep your previous backup and check the new file before relying on it.',{cause:error});
+    }
+  }
+  const restored=await unsealBackup(raw,pass);
+  validate(restored);
+  if(JSON.stringify(restored)!==expected)throw new Error('Backup verification failed. Keep your previous backup.');
+  return raw;
+}

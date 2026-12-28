@@ -498,3 +498,29 @@ test('only the owner can export a data-only Team backup, without credentials or 
   assert.equal(response.body.workspace.store.name,'Fixture Store');
   assert.doesNotMatch(JSON.stringify(response.body),/test-team@bank|owner@example[.]test|backup-staff@example[.]test|scrypt-v2/);
 });
+
+import {verifiedBackup,unsealBackup} from '../dist/drive.mjs';
+import {valid} from '../dist/operations.mjs';
+test('encrypted recovery into a fresh Team database preserves sales and stock across restart',async t=>{
+  const source=await fixture(t),target=await fixture(t);
+  await source.setup();
+  await target.setup();
+  const command=(type,payload,rev)=>source.owner('/api/commands',{type,payload,rev,key:key()});
+  const item=await command('product',{sku:'TEA',name:'Tea',barcode:'4520',price:'100',tax:'5',reorder:'1',stock:'5',cost:'50'},0);
+  assert.equal(item.status,200);
+  const sale=await command('sale',{cart:[{id:item.body.result,quantity:2}],method:'Cash',customer:'Fixture'},1);
+  assert.equal(sale.status,200);
+  const original=(await source.owner('/api/team/backup')).body.workspace;
+  const sealed=await verifiedBackup(original,pass,valid);
+  const workspace=await unsealBackup(sealed,pass);
+  const restore=w=>target.owner('/api/team/import',{workspace:w});
+  assert.equal((await restore({...workspace,journal:null})).status,422);
+  assert.equal((await restore(workspace)).status,200);
+  await target.restart();
+  assert.equal((await restore(workspace)).status,409);
+  const recovered=(await target.owner('/api/team/backup')).body.workspace;
+  assert.equal(recovered.products[0].stock,3);
+  assert.equal(recovered.invoices[0].total,21000);
+  assert.ok(recovered.journal.length);
+  assert.deepEqual(recovered,{...original,rev:1});
+});

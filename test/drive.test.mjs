@@ -49,3 +49,44 @@ test('rejects an upload-session URL on any other origin',async()=>{
   await assert.rejects(drive.save('x'.repeat(4_500_001)),/valid upload session/);
   assert.equal(requests,1);
 });
+
+import {verifiedBackup} from '../dist/drive.mjs';
+import {blank,validateBackup} from '../dist/core.mjs';
+import {migrate,validateErp} from '../dist/erp.mjs';
+const check=s=>{validateBackup(s);validateErp(s);};
+const phrase='fixture only backup phrase';
+test('encrypted export and Drive readback preserve a live company snapshot',async()=>{
+  const state=migrate(blank('परीक्षण'));
+  const original=structuredClone(state);
+  const local=await verifiedBackup(state,phrase,check);
+  assert.deepEqual(await unsealBackup(local,phrase),original);
+  let saved;
+  const remote={
+    async save(raw){saved=raw;state.rev++;return {id:'new-copy'};},
+    async download(id){assert.equal(id,'new-copy');return saved;}
+  };
+  const copy=await verifiedBackup(state,phrase,check,remote);
+  assert.deepEqual(await unsealBackup(copy,phrase),original);
+});
+test('reject missing receipt, interrupted readback, truncation and stale Drive copies',async()=>{
+  const state=migrate(blank('Test'));
+  const stale=await sealBackup({...state,rev:4},phrase);
+  for(const mode of ['missing','offline','truncated','stale']){
+    let saved;
+    const remote={
+      async save(raw){saved=raw;return mode==='missing'?{}:{id:'file'};},
+      async download(){
+        if(mode==='offline')throw new Error('offline');
+        return mode==='stale'?stale:saved.slice(0,-3);
+      }
+    };
+    await assert.rejects(verifiedBackup(state,phrase,check,remote),/could not be verified/);
+  }
+});
+test('invalid and demo snapshots stop before upload',async()=>{
+  let uploads=0;
+  for(const state of [migrate(blank('Demo',true)),{...migrate(blank()),journal:null}]){
+    await assert.rejects(verifiedBackup(state,phrase,check,{save(){uploads++;}}));
+  }
+  assert.equal(uploads,0);
+});

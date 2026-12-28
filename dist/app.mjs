@@ -9,7 +9,7 @@ import {counterView} from './counter-ui.mjs';
 import {matchCode,validProductPhoto,productThumbnail} from './counter.mjs';
 import {amountDue,aging,report,migrate} from './erp.mjs';
 import {valid as validateWorkspace} from './operations.mjs';
-import {drive,loadIdentity,connectDrive,disconnectDrive,driveConnected,driveClientIdKey,validClientId,sealBackup,unsealBackup,encryptedBackupFormat,encryptedBackupFileLimit,plainBackupFileLimit} from './drive.mjs';
+import {drive,loadIdentity,connectDrive,disconnectDrive,driveConnected,driveClientIdKey,validClientId,verifiedBackup,unsealBackup,encryptedBackupFormat,encryptedBackupFileLimit,plainBackupFileLimit} from './drive.mjs';
 import {ledgerIndex,ledgerName,centreName} from './books.mjs';
 import {customerKhata,khataDraft,khataMoney,khataStatus} from './khata.mjs';
 import {booksUi} from './books-ui.mjs';
@@ -1225,27 +1225,26 @@ const formHandlers = {
     permitted('settings');
     requireThat(data.pass===data.confirm,'The passphrases do not match.');
     requireThat(driveConnected(),'Connect Google Drive again.');
+    requireThat(!shared&&!storageError&&!working&&!pendingWrite,'Use a ready local workspace for Drive backups.');
     const snapshot=structuredClone(state);
-    const sealed=await sealBackup(snapshot,data.pass);
-    await drive.save(sealed);
+    await verifiedBackup(snapshot,data.pass,validateWorkspace,drive);
     await driveBackups();
-    toast('Encrypted backup saved to Google Drive.');
+    toast('Drive backup verified by downloading and decrypting it.');
   },
   async 'drive-restore'(data) {
     permitted('settings');
     requireThat(driveConnected()&&selectedDriveBackup,'Select a backup from the Drive list.');
     const raw=await drive.download(selectedDriveBackup);
     const snapshot=await unsealBackup(raw,data.pass);
-    await importCompany(snapshot);
+    requireThat(!shared,'Use Team settings for shared recovery.');
     selectedDriveBackup='';
-    await activateCompany();
-    toast('Drive backup restored as a separate company.');
+    reviewBackup(snapshot);
   },
   async 'team-encrypted-save'(data,element) {
     teamBackupAllowed();
     requireThat(data.pass===data.confirm,'The two passphrases do not match.');
     const {workspace}=await teamRequest('./api/team/backup');
-    const sealed=await sealBackup(workspace,data.pass);
+    const sealed=await verifiedBackup(workspace,data.pass,validateWorkspace);
     if(!element.isConnected||!dialog.open)return;
     teamBackupAllowed();
     download('shopx-team-encrypted-'+today()+'.json',sealed,'application/json');
