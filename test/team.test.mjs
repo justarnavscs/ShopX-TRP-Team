@@ -515,6 +515,21 @@ test('encrypted recovery into a fresh Team database preserves sales and stock ac
   const workspace=await unsealBackup(sealed,pass);
   const restore=w=>target.owner('/api/team/import',{workspace:w});
   assert.equal((await restore({...workspace,journal:null})).status,422);
+  const before=(await target.owner('/api/workspace')).body.workspace;
+  for(const change of [
+    s=>s.journal=[],
+    s=>s.products[0].stock++,
+    s=>s.journal.find(j=>j.type==='Sale').lines[1][0]='Other income',
+    s=>s.invoices[0].payments[0].amount--,
+    s=>s.stockLog.shift()
+  ]){
+    const bad=structuredClone(workspace);
+    change(bad);
+    assert.equal((await restore(bad)).status,422);
+    assert.deepEqual((await target.owner('/api/workspace')).body.workspace,before);
+  }
+  await target.restart();
+  assert.deepEqual((await target.owner('/api/workspace')).body.workspace,before);
   assert.equal((await restore(workspace)).status,200);
   await target.restart();
   assert.equal((await restore(workspace)).status,409);

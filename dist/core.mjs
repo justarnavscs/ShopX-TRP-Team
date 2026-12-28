@@ -80,7 +80,7 @@ export function move(s, p, quantity, value, type, ref, date) {
   p.stock += quantity;
   p.value += value;
   if (p.stock && p.archived) p.archived = false;
-  s.stockLog.unshift({id:id(), date, sku:p.sku, name:p.name, quantity, value, type, ref});
+  s.stockLog.unshift({id:id(), productId:p.id, date, sku:p.sku, name:p.name, quantity, value, type, ref});
 }
 export function saveProduct(s, input, productId = '', date = today()) {
   const sku = clean(input.sku, 32).toUpperCase();
@@ -99,6 +99,8 @@ export function saveProduct(s, input, productId = '', date = today()) {
   requireThat(fields.tax <= 10000, 'Tax must be between 0% and 100%.');
   const current = s.products.find(p => p.id === productId);
   if (current) {
+    // Preserve legacy movement identity before the old SKU can be reused.
+    if(current.sku!==sku)for(const m of s.stockLog)if(!m.productId&&m.sku===current.sku)m.productId=current.id;
     Object.assign(current, fields);
     event(s,'Updated product',sku);
     return current;
@@ -413,6 +415,14 @@ const paymentShape = p => object(p) && string(p.id,32) && integer(p.amount,1,lim
   ((p.upiReference===undefined&&p.upiRequest===undefined)||(p.method==='UPI'&&typeof p.upiReference==='string'&&/^[A-Z0-9]{8,35}$/.test(p.upiReference)&&typeof p.upiRequest==='string'&&/^SX[A-F0-9]{24}$/.test(p.upiRequest)));
 const journalShape = (j,keys) => object(j) && string(j.id,32) && validDate(j.date) && string(j.type,80) && string(j.ref,100) && list(j.lines,l => Array.isArray(l) && l.length === 3 && keys.has(l[0]) && nonnegative(l[1]) && nonnegative(l[2]) && !(l[1] && l[2])) && j.lines.reduce((n,l) => n + l[1],0) === j.lines.reduce((n,l) => n + l[2],0);
 export function validateBackup(s) {
+  validateWorkspaceShape(s);
+  reconcileRecovery(s);
+  return s;
+}
+
+// Existing local stores must remain readable even when a legacy SKU cannot
+// be linked to its historical movements. Imports always use validateBackup.
+export function validateWorkspaceShape(s) {
   const message = 'The backup format is invalid or unsupported.';
   requireThat(object(s) && s.version === 1 && integer(s.rev,0,1e12) && typeof s.demo === 'boolean' && storeShape(s.store) &&
     list(s.products,productShape) && unique(s.products,'id') && unique(s.products,'sku'), message);
@@ -468,4 +478,139 @@ export function countCash(workspace, input) {
   event(workspace,'Counted cash',input.date,'Variance '+money(cashCount.variance)+(note?' · '+note:''));
   workspace.audit[0].cashCount=cashCount;
   return cashCount;
+}
+
+
+// Compare complete postings as multisets. A balanced entry alone can still
+// credit the wrong account, or appear twice for the same source document.
+function reconcileRecovery(s) {
+  const check=(ok,area)=>requireThat(ok,'Backup does not reconcile: '+area+'. No company was changed.');
+  const postings=new Map(), movements=new Map();
+  function count(map,tuple,step) {
+    const key=JSON.stringify(tuple);
+    const n=(map.get(key)||0)+step;
+    if(n)map.set(key,n);else map.delete(key);
+  }
+  const reverse=lines=>lines.map(([a,d,c])=>[a,c,d]);
+  const expected=(type,ref,date,lines)=>{
+    const active=lines.filter(([,d,c])=>d||c);
+    if(active.length)count(postings,[type,ref,date,active],1);
+  };
+  const stock=(type,doc,row,quantity,value,date=doc.date)=>
+    count(movements,[type,doc.id,date,row.id,quantity,value],1);
+  const control=new Set(['Inventory','Sales','Accounts receivable','Accounts payable','Cost of goods sold','Tax payable','Input tax']);
+  for(const v of s.vouchers||[]){
+    check(v.lines.every(([a])=>!control.has(a)),'voucher control accounts');
+    expected(v.type+' voucher',v.id,v.date,v.lines);
+    if(v.reversedOn)expected('Voucher reversal',v.id,v.reversedOn,reverse(v.lines));
+  }
+  for(const b of s.invoices){
+    const sale=(type,lines,date)=>{
+      expected(type,b.id,date,lines);
+      if(b.voided)expected(type+' reversal',b.id,b.voided.date,reverse(lines));
+    };
+    sale('Sale',[['Accounts receivable',b.total,0],['Sales',0,b.net],['Tax payable',0,b.tax],
+      ['Cost of goods sold',b.cost,0],['Inventory',0,b.cost]],b.date);
+    for(const p of b.payments)sale('Payment',[[paymentAccount(p.method),p.amount,0],['Accounts receivable',0,p.amount]],p.date);
+    for(const r of b.rows){
+      stock('Sale',b,r,-r.qty,-r.cost);
+      if(b.voided)stock('Sale reversal',b,r,r.qty,r.cost,b.voided.date);
+    }
+  }
+  for(const b of s.purchases||[]){
+    expected('Purchase',b.id,b.date,[['Inventory',b.net,0],['Input tax',b.tax,0],['Accounts payable',0,b.total]]);
+    for(const p of b.payments)expected('Supplier payment',b.id,p.date,[['Accounts payable',p.amount,0],[paymentAccount(p.method),0,p.amount]]);
+    for(const r of b.rows)stock('Purchase',b,r,r.qty,r.net);
+  }
+  for(const sales of [true,false]){
+    const docs=new Map((sales?s.invoices:s.purchases||[]).map(b=>[b.id,{b,rows:new Map(b.rows.map(r=>[r.id,{r,used:0}])),credit:0,refund:0}]));
+    const notes=(sales?s.creditNotes:s.debitNotes)||[];
+    for(const n of [...notes].reverse()){
+      const doc=docs.get(n.billId);
+      check(doc&&!doc.b.voided&&n.date>=doc.b.date&&n.rows.length,'return source');
+      doc.credit+=n.total;doc.refund+=n.refund;
+      let value=0;
+      for(const r of n.rows){
+        const source=doc.rows.get(r.id);
+        check(source&&r.qty>0&&source.used+r.qty<=source.r.qty,'return quantity');
+        const part=x=>returnShare(x,source.used,r.qty,source.r.qty);
+        check(r.net===part(source.r.net)&&r.tax===part(source.r.tax)&&(!sales||r.stockCost===part(source.r.cost)),'return amounts');
+        source.used+=r.qty;
+        value+=r.stockCost;
+        stock(sales?'Sales return':'Purchase return',n,r,sales?r.qty:-r.qty,sales?r.stockCost:-r.stockCost);
+      }
+      const due=n.total-n.refund, variance=value-n.net,account=paymentAccount(n.method);
+      if(sales)expected('Sales return',n.id,n.date,[['Sales',n.net,0],['Tax payable',n.tax,0],['Accounts receivable',0,due],
+        [account,0,n.refund],['Inventory',value,0],['Cost of goods sold',0,value]]);
+      else expected('Purchase return',n.id,n.date,[['Accounts payable',due,0],[account,n.refund,0],['Input tax',0,n.tax],
+        ['Inventory',0,value],['Purchase variance',Math.max(0,variance),Math.max(0,-variance)]]);
+    }
+    for(const {b,credit,refund} of docs.values())check(credit===(b.credit??0)&&refund===(b.refunded??0),'return totals');
+  }
+  const bySku=new Map(s.products.map(p=>[p.sku,p.id]));
+  const inventory=new Map(s.products.map(p=>[p.id,{quantity:0,value:0}]));
+  check(new Set(s.stockLog.map(m=>m.id)).size===s.stockLog.length,'duplicate movement');
+  for(const m of [...s.stockLog].reverse()){
+    const product=m.productId??bySku.get(m.sku), balance=inventory.get(product);
+    const {quantity:q,value:v,date,ref,type}=m;
+    check(balance&&q!==0&&Math.sign(q)*v>=0,'stock identity or direction');
+    if(q<0){
+      check(balance.quantity>=-q&&-v===roundRatio(balance.value,-q,balance.quantity),'outgoing stock cost');
+    }
+    if(type==='Opening stock'){
+      check(q>0&&ref===m.sku,'opening stock');
+      expected(type,ref,date,[['Inventory',v,0],['Opening equity',0,v]]);
+    }else if(type==='Stock received'){
+      check(q>0,'stock receipt');
+      expected('Stock purchase',m.sku,date,[['Inventory',v,0],['Paid from',0,v]]);
+    }else if(type==='Stock adjustment'){
+      check(q<0,'stock adjustment');
+      expected(type,m.sku,date,[['Stock adjustments',-v,0],['Inventory',0,-v]]);
+    }else if(type==='Physical count'){
+      const gain=Math.max(0,v),loss=Math.max(0,-v);
+      expected(type,ref,date,[['Inventory',gain,loss],['Stock adjustments',loss,gain]]);
+    }else count(movements,[type,ref,date,product,q,v],-1);
+    balance.quantity+=q;balance.value+=v;
+    check(integer(balance.quantity,0,1000000)&&nonnegative(balance.value),'running inventory');
+  }
+  for(const p of s.products){
+    const balance=inventory.get(p.id);
+    check(balance.quantity===p.stock&&balance.value===p.value,'closing inventory');
+  }
+  check(!movements.size,'source stock movements');
+  const audit=new Map();
+  const actions=new Set(['Issued receipt','Imported paid sale','Voided receipt','Recorded purchase','Issued credit note','Issued debit note']);
+  for(const row of s.audit)if(actions.has(row.action))count(audit,[row.action==='Imported paid sale'?'Issued receipt':row.action,row.ref],1);
+  for(const b of s.invoices){
+    count(audit,['Issued receipt',b.id],-1);
+    if(b.voided)count(audit,['Voided receipt',b.id],-1);
+  }
+  for(const b of s.purchases||[])count(audit,['Recorded purchase',b.id],-1);
+  for(const n of s.creditNotes||[])count(audit,['Issued credit note',n.id],-1);
+  for(const n of s.debitNotes||[])count(audit,['Issued debit note',n.id],-1);
+  check(!audit.size,'document audit references');
+  const totals=new Map(),expenses=new Map();
+  for(const a of s.audit)if(a.action==='Recorded expense')count(expenses,a.ref,1);
+  for(const j of s.journal){
+    for(const [account,debit,credit] of j.lines)
+      totals.set(account,(totals.get(account)??0n)+BigInt(debit)-BigInt(credit));
+    let lines=j.lines;
+    if(j.type==='Stock purchase'||j.type==='Expense'){
+      // Legacy stock receipts do not record a separate payment method.
+      check(lines.length===2&&['Cash','Bank clearing'].includes(lines[1][0])&&lines[1][2]>0,'payment account');
+      if(j.type==='Expense'){
+        count(expenses,j.ref,-1);
+        check(lines[0][0]==='Operating expenses'&&lines[0][1]===lines[1][2]&&j.ref,'expense');
+        continue;
+      }
+      lines=[lines[0],['Paid from',0,lines[1][2]]];
+    }
+    count(postings,[j.type,j.ref,j.date,lines],-1);
+  }
+  check(!postings.size&&!expenses.size,'journal source records');
+  const due=docs=>docs.reduce((n,b)=>n+(b.voided?0n:BigInt(outstanding(b))),0n);
+  check((totals.get('Accounts receivable')??0n)===due(s.invoices),'receivables');
+  check((totals.get('Accounts payable')??0n)===-due(s.purchases||[]),'payables');
+  check((totals.get('Inventory')??0n)===s.products.reduce((n,p)=>n+BigInt(p.value),0n),'inventory control');
+
 }
