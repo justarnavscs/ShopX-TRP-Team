@@ -98,3 +98,34 @@ test('fixed and percentage discounts are allocated in paise and survive order fu
   assert.throws(()=>priced(s,cart,false,{discountPercent:'101'}),/0 and 100/);
   validateErp(validateBackup(clone(s)));
 });
+
+test('quoted checkout requires exactly the selected product identities and quantities',()=>{
+  const s=migrate(blank());
+  const a=saveProduct(s,{name:'A',sku:'A',price:'12.34',tax:'5',stock:'10',cost:'4',reorder:'0'});
+  const b=saveProduct(s,{name:'B',sku:'B',price:'56.78',tax:'12',stock:'10',cost:'9',reorder:'0'});
+  const c=saveProduct(s,{name:'C',sku:'C',price:'5.67',tax:'0',stock:'10',cost:'2',reorder:'0'});
+  const cart=[{id:a.id,quantity:2},{id:b.id,quantity:1}];
+  const order=createOrder(s,cart,{customer:'Synthetic customer',discountAmount:'1.01'});
+  const before=clone(s);
+  for(const mismatch of [
+    [...cart,{id:c.id,quantity:1}],   // extra product
+    [cart[0]],                       // missing product
+    [cart[0],{id:c.id,quantity:1}],   // substituted product
+    [{id:a.id,quantity:1},cart[1]],   // wrong quantity
+    [...cart,cart[0]],                // duplicate product
+  ]){
+    assert.throws(()=>createBill(s,mismatch,{method:'Cash'},order.id));
+    assert.deepEqual(s,before,'Rejection must not mutate any workspace records or sequences.');
+  }
+  const bill=createBill(s,[...cart].reverse(),{method:'Cash'},order.id);
+  assert.equal(bill.total,order.total);
+  assert.equal(bill.discount,order.discount);
+  assert.deepEqual(bill.rows.map(r=>[r.id,r.qty]),order.rows.map(r=>[r.id,r.qty]));
+  assert.equal(order.status,'Fulfilled');
+  assert.equal(order.bill,bill.id);
+  assert.equal(a.stock,8);
+  assert.equal(b.stock,9);
+  assert.equal(c.stock,10);
+  assert.throws(()=>createBill(s,cart,{method:'Cash'},order.id),/processed/);
+  validateErp(validateBackup(clone(s)));
+});

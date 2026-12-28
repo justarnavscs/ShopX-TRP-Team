@@ -581,3 +581,41 @@ test('automatic backup snapshots are owner-only, data-only and bound to one logi
   assert.equal((await f.owner('/api/auth/login',{email:'owner@example.test',password:pass})).status,200);
   assert.notEqual((await f.owner(path)).body.scope,a.body.scope);
 });
+
+test('quoted checkout API rejects every basket mismatch without durable mutation',async t=>{
+  const f=await fixture(t), {owner}=f;
+  await f.setup();
+  const state=async()=> (await owner('/api/workspace')).body.workspace;
+  const command=async(type,payload)=>owner('/api/commands',{type,key:key(),rev:(await state()).rev,payload});
+  const product=async sku=>{
+    const res=await command('product',{sku,name:sku,price:'12.34',tax:'5',reorder:'0',stock:'6',cost:'2'});
+    assert.equal(res.status,200,JSON.stringify(res.body));
+    return res.body.result;
+  };
+  const a=await product('A'),b=await product('B'),c=await product('C');
+  const cart=[{id:a,quantity:2},{id:b,quantity:1}];
+  const quote=await command('order',{cart,customer:'Synthetic customer',discountAmount:'1.00'});
+  assert.equal(quote.status,200,JSON.stringify(quote.body));
+  const orderId=quote.body.result,before=await state();
+  for(const mismatch of [[...cart,{id:c,quantity:1}],[cart[0]],[cart[0],{id:c,quantity:1}],[{...cart[0],quantity:1},cart[1]],[...cart,cart[0]]]){
+    assert.equal((await command('sale',{orderId,cart:mismatch,method:'Cash'})).status,422);
+    assert.deepEqual(await state(),before);
+  }
+  await f.restart();
+  assert.deepEqual(await state(),before);
+  const envelope={type:'sale',key:key(),rev:before.rev,payload:{orderId,cart:[...cart].reverse(),method:'Cash'}};
+  const sale=await owner('/api/commands',envelope);
+  assert.equal(sale.status,200,JSON.stringify(sale.body));
+  const after=await state(), bill=after.invoices[0];
+  assert.equal(after.rev,before.rev+1);
+  assert.equal(bill.id,sale.body.result);
+  assert.equal(bill.total,before.orders[0].total);
+  assert.equal(after.orders[0].bill,bill.id);
+  assert.equal(after.orders[0].status,'Fulfilled');
+  assert.deepEqual([a,b,c].map(id=>after.products.find(p=>p.id===id).stock),[4,5,6]);
+  await f.restart();
+  const replay=await owner('/api/commands',envelope);
+  assert.equal(replay.status,200);
+  assert.equal(replay.body.result,bill.id);
+  assert.deepEqual(await state(),after);
+});

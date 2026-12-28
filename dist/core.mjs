@@ -201,9 +201,15 @@ export function saleTotals(s, cart, input, orderId = '') {
   requireThat(!orderId || order, 'This order was already processed.');
   let totals = priced(s,cart,false,order?{}:input);
   if (order) {
+    // Match the entire basket, not merely a subset of the selected products.
+    // Pricing/stock checks have already rejected duplicate selected identities.
+    const selected = new Map(totals.rows.map(row => [row.id,row]));
+    const error = 'This order does not match the selected products and quantities.';
+    requireThat(selected.size === order.rows.length,error);
     const quoted = order.rows.map(row => {
-      const current = totals.rows.find(line => line.id === row.id && line.qty === row.qty);
-      requireThat(current,'This order does not match the selected products.');
+      const current = selected.get(row.id);
+      requireThat(current && current.qty === row.qty,error);
+      selected.delete(row.id);
       return {...row,cost:current.cost};
     });
     totals = summarize(quoted);
