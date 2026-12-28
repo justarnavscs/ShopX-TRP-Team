@@ -9,6 +9,7 @@ import {counterView} from './counter-ui.mjs';
 import {matchCode,validProductPhoto,productThumbnail} from './counter.mjs';
 import {amountDue,aging,report,migrate} from './erp.mjs';
 import {valid as validateWorkspace} from './operations.mjs';
+import {LegacyIdentityError} from './core.mjs';
 import {drive,loadIdentity,connectDrive,disconnectDrive,driveConnected,driveClientIdKey,validClientId,verifiedBackup,unsealBackup,encryptedBackupFormat,encryptedBackupFileLimit,plainBackupFileLimit} from './drive.mjs';
 import {ledgerIndex,ledgerName,centreName} from './books.mjs';
 import {customerKhata,khataDraft,khataMoney,khataStatus} from './khata.mjs';
@@ -1291,7 +1292,10 @@ function reviewBackup(imported) {
   try {
     imported=validateBackup(imported);
     if(shared)imported=validateWorkspace(migrate(imported));
-  } catch { throw new Error('This file is not a valid ShopX backup. The workspace was preserved.'); }
+  } catch(error) {
+    if(error instanceof LegacyIdentityError)throw error;
+    throw new Error('This file is not a valid ShopX backup. The workspace was preserved.');
+  }
   requireThat(!imported.demo,'Choose a backup from a live store.');
   openDialog(shared?'Load company backup':'Confirm workspace import',
     notice(esc(imported.store.name)+' · '+qty(imported.products.length)+' products · '+qty(imported.invoices.length)+' receipts'+

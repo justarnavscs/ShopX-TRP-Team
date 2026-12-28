@@ -53,3 +53,63 @@ test('legacy stock, SKU rename, removal and void reconcile',()=>{
   voidBill(s,s.invoices[0].id,{reason:'error'});
   validateErp(validateBackup(s));
 });
+
+import {readFile} from 'node:fs/promises';
+import {prepareRecovery,LegacyIdentityError,balances} from '../dist/core.mjs';
+import {inventoryAccounting} from '../dist/books.mjs';
+async function historical(){
+  const raw=await readFile(new URL('./fixtures/legacy-rename.json',import.meta.url),'utf8');
+  return unsealBackup(raw,'synthetic legacy fixture');
+}
+test('previous main encrypted SKU rename preserves ledger, stock, documents and original file',async()=>{
+  const old=await historical(), original=structuredClone(old);
+  assert.ok(old.stockLog.every(m=>!Object.hasOwn(m,'productId')));
+  const restored=validateErp(prepareRecovery(old));
+  assert.deepEqual(old,original);
+  assert.deepEqual(restored,{...original,stockLog:original.stockLog.map(m=>({...m,productId:original.products[0].id}))});
+  assert.deepEqual(balances(restored),balances(original));
+  assert.deepEqual(inventoryAccounting(restored),inventoryAccounting(original));
+  assert.equal(restored.products[0].stock,2);
+  assert.equal(restored.products[0].value,10000);
+  assert.equal(restored.invoices[0].total,21000);
+  assert.deepEqual(prepareRecovery(restored),restored);
+  const second=await unsealBackup(await sealBackup(restored,phrase),phrase);
+  assert.deepEqual(prepareRecovery(second),restored);
+});
+const phrase='synthetic legacy fixture';
+const fields=sku=>({sku,name:'Same name',stock:'4',price:'20',cost:'8',tax:'0',reorder:'1'});
+test('single audited rename without a sale is recoverable even with unrelated stock',()=>{
+  const s=migrate(blank());
+  const p=saveProduct(s,fields('A'));
+  saveProduct(s,fields('B'));
+  saveProduct(s,fields('C'),p.id);
+  for(const m of s.stockLog)delete m.productId;
+  const copy=prepareRecovery(s);
+  assert.equal(copy.stockLog.find(m=>m.sku==='A').productId,p.id);
+  assert.equal(copy.stockLog.find(m=>m.sku==='B').productId,s.products[1].id);
+});
+test('two undocumented pairings cannot be resolved by matching quantities or product position',async()=>{
+  const s=migrate(blank());
+  const a=saveProduct(s,fields('A')), b=saveProduct(s,fields('B'));
+  saveProduct(s,fields('C'),a.id);
+  saveProduct(s,fields('D'),b.id);
+  for(const m of s.stockLog)delete m.productId;
+  const original=structuredClone(s);
+  assert.throws(()=>validateBackup(s),LegacyIdentityError);
+  await assert.rejects(importCompany(s),LegacyIdentityError);
+  assert.deepEqual(s,original);
+});
+test('conflicting historical owners stop import and never overwrite an explicit ID',async()=>{
+  const s=await historical();
+  saveProduct(s,fields('TEA'));
+  assert.equal(prepareRecovery(s).stockLog.at(-1).productId,s.products[0].id);
+  // Re-create the ambiguous old-format case without stable IDs.
+  for(const row of s.stockLog)delete row.productId;
+  assert.throws(()=>prepareRecovery(s),LegacyIdentityError);
+  const bad=await historical();
+  bad.stockLog[0].productId='invalid-id';
+  assert.throws(()=>prepareRecovery(bad),/reconcile/);
+  const inconsistent=await historical();
+  inconsistent.journal=[];
+  assert.throws(()=>prepareRecovery(inconsistent),/reconcile/);
+});

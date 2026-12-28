@@ -539,3 +539,26 @@ test('encrypted recovery into a fresh Team database preserves sales and stock ac
   assert.ok(recovered.journal.length);
   assert.deepEqual(recovered,{...original,rev:1});
 });
+
+import {readFile} from 'node:fs/promises';
+test('previous main encrypted catalog rename restores on clean SQLite host after ambiguous import refused',async t=>{
+  const target=await fixture(t);
+  await target.setup();
+  const raw=await readFile(new URL('./fixtures/legacy-rename.json',import.meta.url),'utf8');
+  const original=await unsealBackup(raw,'synthetic legacy fixture');
+  const load=async()=> (await target.owner('/api/team/backup')).body.workspace;
+  const restore=workspace=>target.owner('/api/team/import',{workspace});
+  const before=await load();
+  const ambiguous=structuredClone(original);
+  saveProduct(ambiguous,{sku:'TEA',name:'Another tea',stock:'0',price:'10',cost:'5',tax:'0',reorder:'0'});
+  for(const m of ambiguous.stockLog)delete m.productId;
+  const rejected=await restore(ambiguous);
+  assert.equal(rejected.status,422);
+  assert.match(rejected.body.error,/Legacy stock identities/);
+  await target.restart();
+  assert.deepEqual(await load(),before);
+  assert.equal((await restore(original)).status,200);
+  await target.restart();
+  assert.deepEqual(await load(),{...original,rev:1,stockLog:original.stockLog.map(m=>({...m,productId:original.products[0].id}))});
+  assert.equal((await restore(original)).status,409);
+});

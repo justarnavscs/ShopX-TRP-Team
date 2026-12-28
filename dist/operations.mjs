@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
-import {validateBackup,validateWorkspaceShape,id,requireThat,outstanding} from './core.mjs';
+import {prepareRecovery,validateWorkspaceShape,id,requireThat,outstanding} from './core.mjs';
 import {execute} from './domain.mjs';
 import {migrate,erpAction,saleParty,validateErp} from './erp.mjs';
 import {bookAction,BOOK_ACTIONS,requireCentre} from './books.mjs';
 const erpTypes=new Set(['party','purchase','purchase-order','purchase-cancel','supplier-payment','purchase-return','sale-return','voucher','lock']);
 export const valid = (s,recovery=true) => {
-  if(recovery)validateBackup(s);else validateWorkspaceShape(s);
+  if(recovery)s=prepareRecovery(s);else validateWorkspaceShape(s);
   validateErp(s);
   let debits=0n;
   const limit=BigInt(Number.MAX_SAFE_INTEGER);

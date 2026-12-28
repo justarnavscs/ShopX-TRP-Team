@@ -98,9 +98,11 @@ export function saveProduct(s, input, productId = '', date = today()) {
   }
   requireThat(fields.tax <= 10000, 'Tax must be between 0% and 100%.');
   const current = s.products.find(p => p.id === productId);
+  // An existing installation can add a new item under a retired SKU before
+  // it ever exports a backup. Bind old movements before changing ownership.
+  if(current?.sku!==sku&&s.stockLog.some(m=>m.productId===undefined))
+    s.stockLog=prepareRecovery(s).stockLog;
   if (current) {
-    // Preserve legacy movement identity before the old SKU can be reused.
-    if(current.sku!==sku)for(const m of s.stockLog)if(!m.productId&&m.sku===current.sku)m.productId=current.id;
     Object.assign(current, fields);
     event(s,'Updated product',sku);
     return current;
@@ -414,9 +416,59 @@ function transactionShape(t, productIds) {
 const paymentShape = p => object(p) && string(p.id,32) && integer(p.amount,1,limit) && METHODS.includes(p.method) && validDate(p.date) &&
   ((p.upiReference===undefined&&p.upiRequest===undefined)||(p.method==='UPI'&&typeof p.upiReference==='string'&&/^[A-Z0-9]{8,35}$/.test(p.upiReference)&&typeof p.upiRequest==='string'&&/^SX[A-F0-9]{24}$/.test(p.upiRequest)));
 const journalShape = (j,keys) => object(j) && string(j.id,32) && validDate(j.date) && string(j.type,80) && string(j.ref,100) && list(j.lines,l => Array.isArray(l) && l.length === 3 && keys.has(l[0]) && nonnegative(l[1]) && nonnegative(l[2]) && !(l[1] && l[2])) && j.lines.reduce((n,l) => n + l[1],0) === j.lines.reduce((n,l) => n + l[2],0);
-export function validateBackup(s) {
+// Old logs carry a SKU but no product ID. Resolve once, before checking the
+// books, and never rewrite the original SKU, amount, timestamp or evidence.
+export class LegacyIdentityError extends Error {
+  constructor(){
+    super('Legacy stock identities do not reconcile. Import stopped. Keep the original file and review the SKU history in a separate copy.');
+  }
+}
+function resolveLegacyStock(s) {
+  if(!s.stockLog.some(m=>m.productId===undefined))return s;
+  const owners=new Map(),created=new Set(),updates=new Set(),conflicts=new Set();
+  const link=(sku,id)=>{
+    if(owners.has(sku)&&owners.get(sku)!==id)conflicts.add(sku);
+    else owners.set(sku,id);
+  };
+  for(const p of s.products)link(p.sku,p.id);
+  for(const a of [...s.audit].reverse()){
+    if(a.action==='Created product'){
+      if(created.has(a.ref)||updates.has(a.ref))conflicts.add(a.ref);
+      created.add(a.ref);
+    }else if(a.action==='Updated product')updates.add(a.ref);
+  }
+  // Prices, names and current balances are not identifiers. Historical
+  // documents retain the ID and the SKU that was used at issuance.
+  for(const docs of [s.invoices,s.orders,s.purchases||[],s.purchaseOrders||[]]){
+    for(const doc of docs)for(const r of doc.rows)link(r.sku,r.id);
+  }
+  const current=new Set(s.products.map(p=>p.sku));
+  const retired=[...created].filter(sku=>!current.has(sku));
+  const added=s.products.filter(p=>!created.has(p.sku));
+  // With no document for opening stock, permit a single proven rename.
+  // More than one unlinked rename must never be paired by array order.
+  if(created.size===s.products.length&&retired.length===1&&added.length===1&&
+     updates.has(added[0].sku)&&!owners.has(retired[0])&&
+     (s.products.length===1||updates.size===1))link(retired[0],added[0].id);
+  if(s.products.length===1)for(const sku of updates)link(sku,s.products[0].id);
+  const stockLog=s.stockLog.map(m=>{
+    if(m.productId!==undefined)return m;
+    const productId=owners.get(m.sku);
+    if(!productId||conflicts.has(m.sku))throw new LegacyIdentityError();
+    return {...m,productId};
+  });
+  return {...s,stockLog};
+}
+
+export function prepareRecovery(s) {
   validateWorkspaceShape(s);
-  reconcileRecovery(s);
+  const copy=resolveLegacyStock(s);
+  reconcileRecovery(copy);
+  return copy;
+}
+
+export function validateBackup(s) {
+  prepareRecovery(s);
   return s;
 }
 
@@ -547,11 +599,10 @@ function reconcileRecovery(s) {
     }
     for(const {b,credit,refund} of docs.values())check(credit===(b.credit??0)&&refund===(b.refunded??0),'return totals');
   }
-  const bySku=new Map(s.products.map(p=>[p.sku,p.id]));
   const inventory=new Map(s.products.map(p=>[p.id,{quantity:0,value:0}]));
   check(new Set(s.stockLog.map(m=>m.id)).size===s.stockLog.length,'duplicate movement');
   for(const m of [...s.stockLog].reverse()){
-    const product=m.productId??bySku.get(m.sku), balance=inventory.get(product);
+    const product=m.productId, balance=inventory.get(product);
     const {quantity:q,value:v,date,ref,type}=m;
     check(balance&&q!==0&&Math.sign(q)*v>=0,'stock identity or direction');
     if(q<0){

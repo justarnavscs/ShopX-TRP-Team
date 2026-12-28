@@ -7,7 +7,7 @@ import {resolve,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 import {DatabaseSync} from 'node:sqlite';
-import {blank,PERMISSIONS,cashMovement,today,toCents} from '../dist/core.mjs';
+import {LegacyIdentityError,blank,PERMISSIONS,cashMovement,today,toCents} from '../dist/core.mjs';
 import {TEAM_TEMPLATES,cleanTeamPermissions,teamModules} from '../dist/team-roles.mjs';
 import {migrate} from '../dist/erp.mjs';
 import {valid,apply} from '../dist/operations.mjs';
@@ -416,6 +416,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       bad(404,'Not found.');
     }catch(error) {
       if(res.headersSent){res.destroy();return;}
+      if(error instanceof LegacyIdentityError)return json(res,422,{error:error.message});
       const status=error instanceof AppError?error.status:error?.code?.startsWith?.('ERR_SQLITE')?500:422;
       const message=status===500?'ShopX could not access its database.':status===422&&!(error instanceof AppError)?'ShopX rejected the data. Verify that values and backup format are valid.':error.message;
       json(res,status,{error:message});
