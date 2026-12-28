@@ -48,6 +48,10 @@ test('only owner setup and invitations grant access; cashiers share live stock b
   const html=await outsider('/');
   assert.equal(html.status,200);
   assert.match(html.body,/content="team"/);
+  assert.equal((html.body.match(/href="\.\/team-glass\.css"/g)||[]).length,1);
+  const glass=await outsider('/team-glass.css');
+  assert.equal(glass.status,200);
+  assert.match(glass.headers.get('content-type'),/text\/css/);
   assert.match(html.headers.get('content-security-policy'),/frame-ancestors 'none'/);
   assert.equal((await outsider('/api/workspace')).status,401);
   assert.equal((await outsider('/api/auth/setup',{email:'fake@example.test',company:'Unauthorized',password:pass,code:'a'.repeat(43)})).status,403);

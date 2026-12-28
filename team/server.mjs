@@ -199,7 +199,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       if(method!=='GET'&&method!=='POST') bad(405,'Method not supported.');
       if(method==='POST'&&req.headers.origin!==origin) bad(403,'Open ShopX directly to submit changes.');
       if(method==='GET'&&p==='/') {
-        const html=readFileSync(join(assets,'index.html'),'utf8').replace('<head>','<head><meta name="shopx-mode" content="team">').replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/,'').replace('</head>','<link rel="stylesheet" href="./team-glass.css"></head>');
+        const html=readFileSync(join(assets,'index.html'),'utf8').replace('<head>','<head><meta name="shopx-mode" content="team">').replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/,'');
         res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(html); return;
       }
       if(method==='GET'&&/^\/[a-zA-Z0-9-]+\.(mjs|css|png|wasm|webmanifest|txt)$/.test(p)){

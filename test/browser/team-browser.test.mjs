@@ -84,7 +84,34 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   assert.equal(await mobilePage.locator('.ledger-summary').count(),0);
   await mobilePage.goto(origin+'/#pos');
   await mobilePage.getByRole('heading',{name:'Point of sale'}).waitFor();
+  // A mobile drawer is modal: Tab wraps, Escape returns focus, and
+  // selecting the already active route closes it without a hashchange.
+  const menu=mobilePage.getByRole('button',{name:'Toggle navigation'});
+  await menu.click();
+  assert.equal(await mobilePage.locator('#sidebar').getAttribute('aria-modal'),'true');
+  assert.equal(await mobilePage.locator('.skip').evaluate(el=>el.inert),true);
+  assert.equal(await mobilePage.locator('.workspace').evaluate(el=>el.inert),true);
+  const focusables=()=>mobilePage.locator('#sidebar').evaluate(el=>[...el.querySelectorAll('a[href],button:not(:disabled)')].filter(x=>x.getClientRects().length&&getComputedStyle(x).visibility==='visible').map(x=>x===document.activeElement));
+  await mobilePage.locator('#sidebar a').first().focus();
+  await mobilePage.keyboard.press('Shift+Tab');
+  assert.equal((await focusables()).at(-1),true);
+  await mobilePage.keyboard.press('Tab');
+  assert.equal((await focusables())[0],true);
+  await mobilePage.keyboard.press('Escape');
+  assert.equal(await menu.getAttribute('aria-expanded'),'false');
+  assert.equal(await menu.evaluate(el=>el===document.activeElement),true);
+  await menu.click();
+  await mobilePage.locator('#navigation a[aria-current="page"]').click();
+  assert.equal(await menu.getAttribute('aria-expanded'),'false');
+  assert.equal(await mobilePage.locator('#content').evaluate(el=>el===document.activeElement),true);
   await mobilePage.getByRole('button',{name:/Test tea/}).click();
+  for(const width of [320,390]){
+    await mobilePage.setViewportSize({width,height:844});
+    assert.ok(await mobilePage.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'POS overflow at '+width);
+    const sizes=await mobilePage.locator('.quantity :is(button,input)').evaluateAll(els=>els.map(el=>[el.getBoundingClientRect().width,el.getBoundingClientRect().height]));
+    assert.equal(sizes.length,3);
+    assert.ok(sizes.every(([w,h])=>w>=44&&h>=44),'Quantity targets below 44px at '+width);
+  }
   await mobilePage.getByRole('button',{name:'Issue receipt'}).click();
   await mobilePage.getByRole('heading',{name:'Receipt SX-00001',exact:true}).waitFor({timeout:7000});
   for(const paper of ['A4','A5']){

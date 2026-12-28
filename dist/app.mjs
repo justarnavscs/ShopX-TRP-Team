@@ -214,12 +214,27 @@ function showNav(open) {
   $('scrim').hidden=!open;
   $('menu').setAttribute('aria-expanded',String(open));
   document.querySelector('.workspace').inert=open;
-  if (open) $('close-menu').focus();
+  document.querySelector('.skip').inert=open;
+  if (open) {
+    $('sidebar').setAttribute('role','dialog');
+    $('sidebar').setAttribute('aria-modal','true');
+    $('close-menu').focus();
+  } else {
+    $('sidebar').removeAttribute('role');
+    $('sidebar').removeAttribute('aria-modal');
+  }
 }
 $('menu').innerHTML=icon('menu');
 $('close-menu').innerHTML=icon('close');
 $('close-menu').addEventListener('click',()=>{showNav(false);$('menu').focus();});
 compactLayout.addEventListener('change',e=>{ if (!e.matches) showNav(false); });
+$('sidebar').addEventListener('click',e=>{
+  const link=e.target.closest('a[href]');
+  if(link&&compactLayout.matches&&$('sidebar').classList.contains('open')&&link.hash===location.hash){
+    showNav(false);
+    $('content').focus({preventScroll:true});
+  }
+});
 $('quick-find-icon').innerHTML=icon('search');
 $('quick-find').addEventListener('click',openQuickFind);
 $('menu').addEventListener('click',()=>showNav(!$('sidebar').classList.contains('open')));
@@ -1506,6 +1521,19 @@ document.addEventListener('change',e=>{
   }
 });
 document.addEventListener('keydown',e=>{
+  if(!dialog.open&&$('sidebar').classList.contains('open')){
+    if(e.key==='Escape'){
+      e.preventDefault();showNav(false);$('menu').focus();
+    }else if(e.key==='Tab'){
+      const items=[...$('sidebar').querySelectorAll('a[href],button:not(:disabled)')]
+        .filter(el=>el.getClientRects().length&&getComputedStyle(el).visibility==='visible');
+      const focused=document.activeElement;
+      if(!items.includes(focused)||(e.shiftKey&&focused===items[0])||(!e.shiftKey&&focused===items.at(-1))){
+        e.preventDefault();(e.shiftKey?items.at(-1):items[0])?.focus();
+      }
+    }
+    return;
+  }
   if (e.key==='/'&&!dialog.open&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.target.closest('input,textarea,select,[contenteditable]')) {
     e.preventDefault();
     openQuickFind();
@@ -1519,7 +1547,6 @@ document.addEventListener('keydown',e=>{
     e.target.blur();
     document.querySelector('[data-quantity="'+e.target.dataset.quantity+'"]')?.focus();
   }
-  if (e.key==='Escape'&&$('sidebar').classList.contains('open')) { showNav(false); $('menu').focus(); }
   if (e.key==='Enter'&&e.target.id==='pos-search') {
     e.preventDefault();
     const code=posSearch.trim();
