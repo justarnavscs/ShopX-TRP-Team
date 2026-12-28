@@ -346,3 +346,62 @@ test('owner can invite an Accountant; a phone can inspect trial balance, stock a
   await phone.getByRole('heading',{name:'Module restricted'}).waitFor();
   assert.deepEqual(errors,[]);
 });
+
+test('owner folder backup checks overdue revisions when a visible tab resumes', {timeout:45000},async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'shopx-resume-test-'));
+  const picker=createServer().listen(0,'127.0.0.1');
+  await once(picker,'listening');const port=picker.address().port;await new Promise(r=>picker.close(r));
+  const origin='http://127.0.0.1:'+port;
+  const app=createTeam({origin,directory});
+  app.server.listen(port,'127.0.0.1');await once(app.server,'listening');
+  let browser;
+  t.after(async()=>{await browser?.close();await new Promise(r=>app.server.close(r));await rm(directory,{recursive:true,force:true});});
+  browser=await chromium.launch({headless:true,...(process.env.SHOPX_TEST_CHROMIUM?{executablePath:process.env.SHOPX_TEST_CHROMIUM}:{})});
+  const page=await browser.newPage();
+  await page.addInitScript(()=>{
+    const now=Date.now.bind(Date);
+    let offset=0;
+    Date.now=()=>now()+offset;
+    window.advanceBackupClock=()=>{offset+=16*60*1000;};
+    window.copies=[];
+    window.showDirectoryPicker=async()=>({
+      async getFileHandle(name,options){
+        if(!options?.create)throw new DOMException('Missing','NotFoundError');
+        let bytes;
+        return {
+          async createWritable(){return {async write(data){bytes=data;},async close(){window.copies.push(bytes);}};},
+          async getFile(){return new Blob([bytes]);}
+        };
+      }
+    });
+  });
+  await page.goto(origin);
+  await page.getByLabel('Company name',{exact:true}).fill('Resume fixture');
+  await page.getByLabel('Setup code',{exact:true}).fill(app.setupCode);
+  await page.getByLabel('Email',{exact:true}).fill('owner@example.test');
+  await page.getByLabel('Password',{exact:true}).fill(password);
+  await page.getByRole('button',{name:'Set up your company'}).click();
+  await page.getByRole('heading',{name:'Working desk'}).waitFor();
+  await page.getByRole('link',{name:'Settings',exact:true}).click();
+  await page.getByRole('button',{name:'Set up folder backups'}).click();
+  const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('Backup passphrase').fill('synthetic folder pass');
+  await dialog.getByLabel('Confirm passphrase').fill('synthetic folder pass');
+  await dialog.getByRole('button',{name:'Choose folder and start'}).click();
+  await page.getByText(/Verified .*revision 0/).waitFor();
+  await page.getByRole('link',{name:'Inventory',exact:true}).click();
+  await page.getByRole('button',{name:'Add product',exact:true}).click();
+  await dialog.getByLabel('Product name').fill('Resume cup');
+  await dialog.getByLabel('SKU',{exact:true}).fill('CUP');
+  await dialog.getByLabel('Unit price (₹)',{exact:true}).fill('25');
+  await dialog.getByRole('button',{name:'Add product',exact:true}).click();
+  await page.getByText('Resume cup',{exact:true}).waitFor();
+  await page.getByRole('link',{name:'Settings',exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.copies.length),1);
+  await page.evaluate(()=>{window.advanceBackupClock();window.dispatchEvent(new Event('focus'));document.dispatchEvent(new Event('visibilitychange'));});
+  await page.getByText(/Verified .*revision 1/).waitFor();
+  assert.equal(await page.evaluate(()=>window.copies.length),2);
+  await page.getByRole('button',{name:'Stop backups'}).click();
+  await page.evaluate(()=>{window.advanceBackupClock();window.dispatchEvent(new Event('focus'));});
+  assert.equal(await page.evaluate(()=>window.copies.length),2);
+});

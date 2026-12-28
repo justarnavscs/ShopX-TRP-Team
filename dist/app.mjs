@@ -578,11 +578,12 @@ function whatsapp() {
     panel(panelHead('How sharing works')+notice('ShopX prepares text for your review. Opening a draft hands the reply to WhatsApp, where you choose a recipient and confirm sending. Automated replies require a separate WhatsApp Business connection.'));
 }
 
+const folderInterval=15*60*1000;
 let folderSession=null,folderStatus='';
 function folderPanel(){
   if(!access?.owner||role||company.sample||typeof window.showDirectoryPicker!=='function')return '';
   return panel(panelHead('Automatic folder backups')+
-    notice('Save an encrypted copy now and every 15 minutes when records change. Keep this tab open. Browser sleep can delay checks. Each version uses a new file. Monitor free space and keep a separate off-device copy.')+
+    notice('Save an encrypted copy now and every 15 minutes when records change. Keep this tab open. Browser sleep can delay checks; overdue checks run when the tab resumes. Each version uses a new file. Monitor free space and keep a separate off-device copy.')+
     '<p id="folder-status" role="status">'+esc(folderStatus||'Off for this session.')+'</p>'+
     (folderSession?actions([button('Check now','folder-check'),button('Stop backups','folder-stop')]):
      button('Set up folder backups','folder-open')));
@@ -596,6 +597,15 @@ function stopFolder(message=''){
   folderStatus=message;
 }
 window.addEventListener('pagehide',()=>stopFolder());
+function resumeFolder(){
+  const session=folderSession;
+  if(!session||document.visibilityState!=='visible')return;
+  const elapsed=Date.now()-session.lastCheck;
+  if(elapsed<0||elapsed>=folderInterval)void folderTick(session);
+}
+window.addEventListener('focus',resumeFolder);
+window.addEventListener('online',resumeFolder);
+document.addEventListener('visibilitychange',resumeFolder);
 window.addEventListener('pageshow',event=>{
   if(event.persisted&&$('folder-status'))render();
 });
@@ -605,7 +615,9 @@ function folderAllowed(){
     'Finish pending changes and open a live company as owner.');
 }
 async function folderTick(session){
-  if(!session||session!==folderSession||working||pendingWrite)return;
+  if(!session||session!==folderSession||working||pendingWrite||session.checking)return;
+  session.checking=true;
+  session.lastCheck=Date.now();
   try{
     const result=await session.writer.save(async()=>{
       folderAllowed();
@@ -625,7 +637,7 @@ async function folderTick(session){
     toast(folderStatus);
     const status=$('folder-status');
     if(status)render();
-  }
+  }finally{session.checking=false;}
 }
 function folderDialog(){
   folderAllowed();
@@ -644,12 +656,12 @@ async function beginFolder(data,element){
   if(!element.isConnected||!dialog.open||selected!==company.id)return;
   folderAllowed();
   stopFolder();
-  const session={company:selected,writer:folderVersions(directory,data.pass,validateWorkspace)};
+  const session={company:selected,writer:folderVersions(directory,data.pass,validateWorkspace),lastCheck:0,checking:false};
   folderSession=session;
   folderStatus='Checking first backup…';
   closeDialog();
   render();
-  session.timer=setInterval(()=>void folderTick(session),15*60*1000);
+  session.timer=setInterval(()=>void folderTick(session),folderInterval);
   await folderTick(session);
 }
 async function folderSnapshot(){
