@@ -106,10 +106,12 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   const menu=mobilePage.getByRole('button',{name:'Toggle navigation'});
   await menu.click();
   assert.equal(await mobilePage.locator('#sidebar').getAttribute('aria-modal'),'true');
+  assert.equal(await mobilePage.locator('#close-menu').evaluate(el=>el===document.activeElement),true,'Opening drawer must immediately move focus');
   assert.equal(await mobilePage.locator('.skip').evaluate(el=>el.inert),true);
   assert.equal(await mobilePage.locator('.workspace').evaluate(el=>el.inert),true);
   const focusables=()=>mobilePage.locator('#sidebar').evaluate(el=>[...el.querySelectorAll('a[href],button:not(:disabled)')].filter(x=>x.getClientRects().length&&getComputedStyle(x).visibility==='visible').map(x=>x===document.activeElement));
   await mobilePage.locator('#sidebar a').first().focus();
+  assert.equal((await focusables())[0],true,'First drawer item must accept focus during slide');
   await mobilePage.keyboard.press('Shift+Tab');
   assert.equal((await focusables()).at(-1),true);
   await mobilePage.keyboard.press('Tab');

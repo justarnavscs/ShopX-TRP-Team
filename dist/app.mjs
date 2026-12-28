@@ -220,7 +220,8 @@ function showNav(open) {
   if (open) {
     $('sidebar').setAttribute('role','dialog');
     $('sidebar').setAttribute('aria-modal','true');
-    $('close-menu').focus();
+    // Visibility is immediate; the slide animation must not delay keyboard focus.
+    $('close-menu').focus({preventScroll:true});
   } else {
     $('sidebar').removeAttribute('role');
     $('sidebar').removeAttribute('aria-modal');

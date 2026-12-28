@@ -167,7 +167,7 @@ code { background: #eef3ee; padding: .1em .3em; border-radius: 4px; overflow-wra
 @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } .metric-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } }
 @media (max-width: 680px) {
   .shell { display: block; }
-  .sidebar { position: fixed; top: 0; left: 0; width: min(274px,85vw); transform: translateX(-105%); visibility: hidden; transition: transform .18s, visibility .18s; }
+  .sidebar { position: fixed; top: 0; left: 0; width: min(274px,85vw); transform: translateX(-105%); visibility: hidden; transition: transform .18s; }
   .sidebar.open { transform: none; visibility: visible; }
   .mobile-menu { display: inline-flex !important; }
   .breadcrumb > span { display: none; }
