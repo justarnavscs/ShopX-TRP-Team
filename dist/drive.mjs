@@ -9,6 +9,8 @@ export const plainBackupFileLimit=20_000_000;
 const format=encryptedBackupFormat;
 const bytesLimit=plainBackupFileLimit;
 const timeout=30_000;
+const validFileId=id=>typeof id==='string'&&/^[\w-]{1,150}$/.test(id);
+const validRevision=revision=>typeof revision==='string'&&revision.length>0&&revision.length<=512;
 export const driveClientIdKey='shopx-drive-client-id';
 export const validClientId=id=>/^[a-z0-9-]+\.apps\.googleusercontent\.com$/i.test(id);
 let sdk, token='', expires=0;
@@ -85,8 +87,7 @@ export function connectDrive(clientId) {
   });
 }
 export function createDriveApi(getToken,fetcher=globalThis.fetch) {
-  async function call(url,options={}) {
-    const access=getToken();
+  async function call(url,options={},access=getToken()) {
     if (!access) throw new Error('Connect Google Drive to continue.');
     const headers=new Headers(options.headers);
     headers.set('Authorization','Bearer '+access);
@@ -95,12 +96,28 @@ export function createDriveApi(getToken,fetcher=globalThis.fetch) {
     if (!response.ok) throw new Error('Google Drive could not complete this operation (HTTP '+response.status+').');
     return response;
   }
+  async function download(fileId,access) {
+    if(!validFileId(fileId))throw new Error('Choose a valid backup file.');
+    const response=await call(api+'/drive/v3/files/'+fileId+'?alt=media',{cache:'no-store'},access);
+    if(Number(response.headers.get('content-length'))>27_000_000) throw new Error('This backup exceeds the supported size.');
+    const body=await response.text();
+    if(body.length>27_000_000)throw new Error('This backup exceeds the supported size.');
+    return body;
+  }
   return {
-    async list() {
+    async listPage(pageToken="") {
       const url=new URL(api+'/drive/v3/files');
       url.search=new URLSearchParams({q:"trashed = false and appProperties has { key='shopx' and value='"+marker+"' }",
-        spaces:'drive',orderBy:'createdTime desc',pageSize:50,fields:'files(id,name,createdTime,size)'});
-      return (await (await call(url)).json()).files||[];
+        spaces:'drive',orderBy:'createdTime desc',pageSize:50,fields:'nextPageToken,files(id,name,createdTime,size,headRevisionId)'});
+      if(pageToken)url.searchParams.set('pageToken',pageToken);
+      const page=await (await call(url)).json();
+      if(!Array.isArray(page?.files)||page.files.some(f=>!validFileId(f?.id)||typeof f.name!=='string'||!validRevision(f.headRevisionId))||
+        (page.nextPageToken!=null&&typeof page.nextPageToken!=='string'))
+        throw new Error('Drive returned incomplete backup history. Reopen the list to retry.');
+      return {files:page.files,next:page.nextPageToken||''};
+    },
+    async list() {
+      return (await this.listPage()).files;
     },
     async save(backup) {
       const name='ShopX '+new Date().toISOString().slice(0,19).replaceAll(':','-')+'.json';
@@ -121,14 +138,111 @@ export function createDriveApi(getToken,fetcher=globalThis.fetch) {
       if(session.origin!==api||!session.pathname.startsWith('/upload/drive/v3/files')) throw new Error('Google Drive did not return a valid upload session.');
       return (await call(session,{method:'PUT',headers:{'Content-Type':'application/json'},body:bytes})).json();
     },
-    async download(fileId) {
-      if(!/^[\w-]{1,150}$/.test(fileId))throw new Error('Choose a valid backup file.');
-      const response=await call(api+'/drive/v3/files/'+fileId+'?alt=media');
-      if(Number(response.headers.get('content-length'))>27_000_000) throw new Error('This backup exceeds the supported size.');
-      const body=await response.text();
-      if (body.length>27_000_000) throw new Error('This backup exceeds the supported size.');
-      return body;
+    download,
+    async downloadVersion(file) {
+      if(!validFileId(file?.id)||!validRevision(file.headRevisionId))
+        throw new Error('Reopen Drive history and select a backup version.');
+      const access=getToken();
+      const url=api+'/drive/v3/files/'+file.id+'?fields=id,headRevisionId,trashed,appProperties';
+      const checkConnection=()=>{
+        if(getToken()!==access)throw new Error('Drive connection changed. Reopen Drive history.');
+      };
+      // Compare the selected content revision before and after the media read.
+      // A newer copy must be selected explicitly, even if it decrypts successfully.
+      async function checkVersion(){
+        checkConnection();
+        const current=await (await call(url,{cache:'no-store'},access)).json();
+        checkConnection();
+        if(current?.id!==file.id||current.trashed!==false||current.appProperties?.shopx!==marker||
+          current.headRevisionId!==file.headRevisionId)
+          throw new Error('This Drive backup changed. Reopen Drive history and select the copy again.');
+      }
+      await checkVersion();
+      const raw=await download(file.id,access);
+      await checkVersion();
+      return raw;
     }
   };
 }
 export const drive=createDriveApi(()=>driveConnected()?token:'');
+
+// Verify the serialized snapshot without importing it into the active company.
+export async function verifiedBackup(workspace,pass,validate,remote=null) {
+  const expected=JSON.stringify(workspace);
+  const snapshot=JSON.parse(expected);
+  validate(snapshot);
+  if(snapshot.demo||snapshot.invoices.some(row=>row.demo))
+    throw new Error('Choose a live company for recovery backups.');
+  const sealed=await sealBackup(snapshot,pass);
+  let raw=sealed;
+  if(remote){
+    const saved=await remote.save(sealed);
+    try {
+      if(typeof saved?.id!=='string'||!saved.id)throw new Error('Missing Drive file ID.');
+      raw=await remote.download(saved.id);
+      if(raw!==sealed)throw new Error('Drive returned different contents.');
+    } catch(error) {
+      throw new Error('Drive upload could not be verified. Keep your previous backup and check the new file before relying on it.',{cause:error});
+    }
+  }
+  const restored=await unsealBackup(raw,pass);
+  validate(restored);
+  if(JSON.stringify(restored)!==expected)throw new Error('Backup verification failed. Keep your previous backup.');
+  return raw;
+}
+
+// Each session owns one directory handle and one passphrase in memory.
+// The caller owns the timer and must cancel on workspace or access changes.
+export function folderVersions(directory,passphrase,validate) {
+  let active=true,busy=false,binding,last=-1;
+  const check=()=>{if(!active)throw new Error('Backup session ended.');};
+  function stop(){active=false;passphrase='';directory=null;}
+  return {
+    stop,
+    async save(read){
+      check();
+      if(busy)return;
+      busy=true;
+      try {
+        const {workspace,scope}=await read();
+        check();
+        if(typeof scope!=='string'||!scope||binding!==undefined&&scope!==binding)
+          throw new Error('Workspace or session changed.');
+        binding=scope;
+        const rev=workspace.rev;
+        if(!Number.isSafeInteger(rev)||rev<0||rev<last)throw new Error('Unexpected workspace revision.');
+        if(last===rev)return;
+        const raw=await verifiedBackup(workspace,passphrase,validate);
+        check();
+        const suffix=Array.from(rnd(12),n=>n.toString(16).padStart(2,'0')).join('');
+        const name='ShopX-'+new Date().toISOString().replaceAll(':','-')+'-'+suffix+'.json';
+        // Never intentionally replace a previous version, including on a name collision.
+        try {
+          await directory.getFileHandle(name);
+          throw new Error('Backup name already exists.');
+        }catch(error){if(error.name!=='NotFoundError')throw error;}
+        check();
+        const file=await directory.getFileHandle(name,{create:true});
+        check();
+        const stream=await file.createWritable();
+        try {
+          check();
+          await stream.write(raw);
+          check();
+          await stream.close();
+        }catch(error){
+          try{await stream.abort();}catch{}
+          throw error;
+        }
+        check();
+        const saved=await file.getFile();
+        if(saved.size!==encoder.encode(raw).byteLength||await saved.text()!==raw)
+          throw new Error('The saved backup did not match the verified copy.');
+        check();
+        last=rev;
+        return {name,rev};
+      }catch(error){stop();throw error;}
+      finally{busy=false;}
+    }
+  };
+}

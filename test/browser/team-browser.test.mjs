@@ -42,6 +42,18 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   await desktopPage.getByRole('button',{name:'Set up your company'}).click();
   await desktopPage.getByRole('heading',{name:'Working desk'}).waitFor();
   await desktopPage.getByRole('link',{name:'Inventory',exact:true}).click();
+  await desktopPage.locator('#navigation a[href="#overview"]').click();
+  await desktopPage.getByRole('heading',{name:'Working desk'}).waitFor();
+  await desktopPage.keyboard.press('/');
+  const finder=desktopPage.getByRole('dialog');
+  await finder.getByText('Recently opened',{exact:true}).waitFor();
+  await finder.getByLabel('Screen or record').fill('Inventory');
+  await desktopPage.keyboard.press('ArrowDown');
+  assert.equal(await finder.getByRole('link',{name:'Inventory',exact:true}).evaluate(el=>el===document.activeElement),true);
+  await desktopPage.keyboard.press('ArrowUp');
+  assert.equal(await finder.getByLabel('Screen or record').evaluate(el=>el===document.activeElement),true);
+  await desktopPage.keyboard.press('Enter');
+  await desktopPage.waitForURL('**/#inventory');
   await desktopPage.getByRole('button',{name:'Add product',exact:true}).click();
   const edit=desktopPage.getByRole('dialog');
   await edit.getByLabel('Product name').fill('Test tea');
@@ -79,12 +91,44 @@ test('owner invites a mobile cashier; checkout updates the same inventory and re
   await mobilePage.getByRole('button',{name:'Join your ShopX team'}).click();
   await mobilePage.getByRole('heading',{name:'Point of sale'}).waitFor();
   assert.equal(await mobilePage.locator('a[href="#inventory-books"]').count(),0);
+  await mobilePage.getByRole('button',{name:'Find a screen'}).click();
+  const cashierFinder=mobilePage.getByRole('dialog');
+  await cashierFinder.getByText('Recently opened',{exact:true}).waitFor();
+  assert.equal(await cashierFinder.locator('a[href="#inventory-books"],a[href="#settings"]').count(),0);
+  await cashierFinder.getByRole('button',{name:'Close dialog'}).click();
   await mobilePage.goto(origin+'/#inventory-books');
   await mobilePage.getByRole('heading',{name:'Module restricted'}).waitFor();
   assert.equal(await mobilePage.locator('.ledger-summary').count(),0);
   await mobilePage.goto(origin+'/#pos');
   await mobilePage.getByRole('heading',{name:'Point of sale'}).waitFor();
+  // A mobile drawer is modal: Tab wraps, Escape returns focus, and
+  // selecting the already active route closes it without a hashchange.
+  const menu=mobilePage.getByRole('button',{name:'Toggle navigation'});
+  await menu.click();
+  assert.equal(await mobilePage.locator('#sidebar').getAttribute('aria-modal'),'true');
+  assert.equal(await mobilePage.locator('.skip').evaluate(el=>el.inert),true);
+  assert.equal(await mobilePage.locator('.workspace').evaluate(el=>el.inert),true);
+  const focusables=()=>mobilePage.locator('#sidebar').evaluate(el=>[...el.querySelectorAll('a[href],button:not(:disabled)')].filter(x=>x.getClientRects().length&&getComputedStyle(x).visibility==='visible').map(x=>x===document.activeElement));
+  await mobilePage.locator('#sidebar a').first().focus();
+  await mobilePage.keyboard.press('Shift+Tab');
+  assert.equal((await focusables()).at(-1),true);
+  await mobilePage.keyboard.press('Tab');
+  assert.equal((await focusables())[0],true);
+  await mobilePage.keyboard.press('Escape');
+  assert.equal(await menu.getAttribute('aria-expanded'),'false');
+  assert.equal(await menu.evaluate(el=>el===document.activeElement),true);
+  await menu.click();
+  await mobilePage.locator('#navigation a[aria-current="page"]').click();
+  assert.equal(await menu.getAttribute('aria-expanded'),'false');
+  assert.equal(await mobilePage.locator('#content').evaluate(el=>el===document.activeElement),true);
   await mobilePage.getByRole('button',{name:/Test tea/}).click();
+  for(const width of [320,390]){
+    await mobilePage.setViewportSize({width,height:844});
+    assert.ok(await mobilePage.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'POS overflow at '+width);
+    const sizes=await mobilePage.locator('.quantity :is(button,input)').evaluateAll(els=>els.map(el=>[el.getBoundingClientRect().width,el.getBoundingClientRect().height]));
+    assert.equal(sizes.length,3);
+    assert.ok(sizes.every(([w,h])=>w>=44&&h>=44),'Quantity targets below 44px at '+width);
+  }
   await mobilePage.getByRole('button',{name:'Issue receipt'}).click();
   await mobilePage.getByRole('heading',{name:'Receipt SX-00001',exact:true}).waitFor({timeout:7000});
   for(const paper of ['A4','A5']){
@@ -301,4 +345,63 @@ test('owner can invite an Accountant; a phone can inspect trial balance, stock a
   await phone.goto(origin+'/#settings');
   await phone.getByRole('heading',{name:'Module restricted'}).waitFor();
   assert.deepEqual(errors,[]);
+});
+
+test('owner folder backup checks overdue revisions when a visible tab resumes', {timeout:45000},async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'shopx-resume-test-'));
+  const picker=createServer().listen(0,'127.0.0.1');
+  await once(picker,'listening');const port=picker.address().port;await new Promise(r=>picker.close(r));
+  const origin='http://127.0.0.1:'+port;
+  const app=createTeam({origin,directory});
+  app.server.listen(port,'127.0.0.1');await once(app.server,'listening');
+  let browser;
+  t.after(async()=>{await browser?.close();await new Promise(r=>app.server.close(r));await rm(directory,{recursive:true,force:true});});
+  browser=await chromium.launch({headless:true,...(process.env.SHOPX_TEST_CHROMIUM?{executablePath:process.env.SHOPX_TEST_CHROMIUM}:{})});
+  const page=await browser.newPage();
+  await page.addInitScript(()=>{
+    const now=Date.now.bind(Date);
+    let offset=0;
+    Date.now=()=>now()+offset;
+    window.advanceBackupClock=()=>{offset+=16*60*1000;};
+    window.copies=[];
+    window.showDirectoryPicker=async()=>({
+      async getFileHandle(name,options){
+        if(!options?.create)throw new DOMException('Missing','NotFoundError');
+        let bytes;
+        return {
+          async createWritable(){return {async write(data){bytes=data;},async close(){window.copies.push(bytes);}};},
+          async getFile(){return new Blob([bytes]);}
+        };
+      }
+    });
+  });
+  await page.goto(origin);
+  await page.getByLabel('Company name',{exact:true}).fill('Resume fixture');
+  await page.getByLabel('Setup code',{exact:true}).fill(app.setupCode);
+  await page.getByLabel('Email',{exact:true}).fill('owner@example.test');
+  await page.getByLabel('Password',{exact:true}).fill(password);
+  await page.getByRole('button',{name:'Set up your company'}).click();
+  await page.getByRole('heading',{name:'Working desk'}).waitFor();
+  await page.getByRole('link',{name:'Settings',exact:true}).click();
+  await page.getByRole('button',{name:'Set up folder backups'}).click();
+  const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('Backup passphrase').fill('synthetic folder pass');
+  await dialog.getByLabel('Confirm passphrase').fill('synthetic folder pass');
+  await dialog.getByRole('button',{name:'Choose folder and start'}).click();
+  await page.getByText(/Verified .*revision 0/).waitFor();
+  await page.getByRole('link',{name:'Inventory',exact:true}).click();
+  await page.getByRole('button',{name:'Add product',exact:true}).click();
+  await dialog.getByLabel('Product name').fill('Resume cup');
+  await dialog.getByLabel('SKU',{exact:true}).fill('CUP');
+  await dialog.getByLabel('Unit price (₹)',{exact:true}).fill('25');
+  await dialog.getByRole('button',{name:'Add product',exact:true}).click();
+  await page.getByText('Resume cup',{exact:true}).waitFor();
+  await page.getByRole('link',{name:'Settings',exact:true}).click();
+  assert.equal(await page.evaluate(()=>window.copies.length),1);
+  await page.evaluate(()=>{window.advanceBackupClock();window.dispatchEvent(new Event('focus'));document.dispatchEvent(new Event('visibilitychange'));});
+  await page.getByText(/Verified .*revision 1/).waitFor();
+  assert.equal(await page.evaluate(()=>window.copies.length),2);
+  await page.getByRole('button',{name:'Stop backups'}).click();
+  await page.evaluate(()=>{window.advanceBackupClock();window.dispatchEvent(new Event('focus'));});
+  assert.equal(await page.evaluate(()=>window.copies.length),2);
 });
