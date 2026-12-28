@@ -261,6 +261,12 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       const user=userOf(req);
       if(!user) bad(401,'Sign in to your ShopX team.');
       if(method==='GET'&&p==='/api/workspace') return json(res,200,snapshot(read(),user));
+      if(method==='GET'&&p==='/api/team/backup-version'){
+        mustOwner(user);
+        // Bind an open folder to this login. The marker is not a credential
+        // and is never included in the encrypted business snapshot.
+        return json(res,200,{workspace:dataBackup(read()),scope:hash('folder-v1:'+getCookie(req))});
+      }
       if(method==='GET'&&p==='/api/team/backup'){mustOwner(user);return json(res,200,{workspace:dataBackup(read())});}
       if(method==='GET'&&p==='/api/team/customers/template'){
         mustOwner(user);

@@ -562,3 +562,22 @@ test('previous main encrypted catalog rename restores on clean SQLite host after
   assert.deepEqual(await load(),{...original,rev:1,stockLog:original.stockLog.map(m=>({...m,productId:original.products[0].id}))});
   assert.equal((await restore(original)).status,409);
 });
+
+test('automatic backup snapshots are owner-only, data-only and bound to one login',async t=>{
+  const f=await fixture(t);await f.setup();
+  const path='/api/team/backup-version',email='folder-staff@example.test';
+  assert.equal((await f.outsider(path)).status,401);
+  const staff=f.browser(),code=await f.invite(email);
+  assert.equal((await staff('/api/auth/join',{email,password:pass,code})).status,200);
+  assert.equal((await staff(path)).status,403);
+  const a=await f.owner(path);
+  assert.equal(a.status,200);
+  assert.equal(a.headers.get('cache-control'),'no-store');
+  assert.deepEqual(a.body.workspace,(await f.owner('/api/team/backup')).body.workspace);
+  assert.match(a.body.scope,/^[a-f0-9]{64}$/);
+  assert.equal((await f.owner(path)).body.scope,a.body.scope);
+  assert.equal((await f.owner('/api/auth/logout',{})).status,200);
+  assert.equal((await f.owner(path)).status,401);
+  assert.equal((await f.owner('/api/auth/login',{email:'owner@example.test',password:pass})).status,200);
+  assert.notEqual((await f.owner(path)).body.scope,a.body.scope);
+});

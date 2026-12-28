@@ -10,7 +10,7 @@ import {matchCode,validProductPhoto,productThumbnail} from './counter.mjs';
 import {amountDue,aging,report,migrate} from './erp.mjs';
 import {valid as validateWorkspace} from './operations.mjs';
 import {LegacyIdentityError} from './core.mjs';
-import {drive,loadIdentity,connectDrive,disconnectDrive,driveConnected,driveClientIdKey,validClientId,verifiedBackup,unsealBackup,encryptedBackupFormat,encryptedBackupFileLimit,plainBackupFileLimit} from './drive.mjs';
+import {folderVersions,drive,loadIdentity,connectDrive,disconnectDrive,driveConnected,driveClientIdKey,validClientId,verifiedBackup,unsealBackup,encryptedBackupFormat,encryptedBackupFileLimit,plainBackupFileLimit} from './drive.mjs';
 import {ledgerIndex,ledgerName,centreName} from './books.mjs';
 import {customerKhata,khataDraft,khataMoney,khataStatus} from './khata.mjs';
 import {booksUi} from './books-ui.mjs';
@@ -127,6 +127,7 @@ const openTeamAuth=shared?teamAuth($,esc,refresh,()=>!!access):null;
 async function refresh() {
   try {
     const response=await request('./api/workspace');
+    if(shared&&!response.access.owner)stopFolder();
     if(shared&&access&&JSON.stringify(access.flags)!==JSON.stringify(response.access.flags)) {
       closeDialog(); clearCart(); pendingWrite=null; pendingBackup=null; pendingCatalogue=null; expert.reset();
     }
@@ -138,6 +139,7 @@ async function refresh() {
     }
     render();
   } catch (error) {
+    if(shared&&[401,403].includes(error.status))stopFolder();
     if (shared&&error.status===401) {
       access=null; state={...blank(),members:[]}; clearCart(); pendingWrite=null; pendingBackup=null; pendingCatalogue=null; closeDialog();
       $('content').replaceChildren();
@@ -550,11 +552,93 @@ function whatsapp() {
       '<div id="whatsapp-result" class="layout-gap" aria-live="polite"></div>')+
     panel(panelHead('How sharing works')+notice('ShopX prepares text for your review. Opening a draft hands the reply to WhatsApp, where you choose a recipient and confirm sending. Automated replies require a separate WhatsApp Business connection.'));
 }
+
+let folderSession=null,folderStatus='';
+function folderPanel(){
+  if(!access?.owner||role||company.sample||typeof window.showDirectoryPicker!=='function')return '';
+  return panel(panelHead('Automatic folder backups')+
+    notice('Save an encrypted copy now and every 15 minutes when records change. Keep this tab open. Browser sleep can delay checks. Each version uses a new file. Monitor free space and keep a separate off-device copy.')+
+    '<p id="folder-status" role="status">'+esc(folderStatus||'Off for this session.')+'</p>'+
+    (folderSession?actions([button('Check now','folder-check'),button('Stop backups','folder-stop')]):
+     button('Set up folder backups','folder-open')));
+}
+function stopFolder(message=''){
+  if(folderSession){
+    clearInterval(folderSession.timer);
+    folderSession.writer.stop();
+    folderSession=null;
+  }
+  folderStatus=message;
+}
+window.addEventListener('pagehide',()=>stopFolder());
+window.addEventListener('pageshow',event=>{
+  if(event.persisted&&$('folder-status'))render();
+});
+function folderAllowed(){
+  permitted('settings');
+  requireThat(access?.owner&&!role&&!company.sample&&!storageError&&!working&&!pendingWrite,
+    'Finish pending changes and open a live company as owner.');
+}
+async function folderTick(session){
+  if(!session||session!==folderSession||working||pendingWrite)return;
+  try{
+    const result=await session.writer.save(async()=>{
+      folderAllowed();
+      const response=await folderSnapshot();
+      folderAllowed();
+      requireThat(session.company===company.id,'Company changed.');
+      return response;
+    });
+    if(session!==folderSession||!result)return;
+    folderStatus='Verified '+result.name+' · revision '+result.rev+'.';
+    const status=$('folder-status');
+    if(status)status.textContent=folderStatus;
+  }catch{
+    if(session!==folderSession)return;
+    const last=folderStatus.startsWith('Verified ')?' Last success: '+folderStatus:'';
+    stopFolder('Backups stopped. The latest copy is unverified. Keep earlier files, check access and disk space, then set up again.'+last);
+    toast(folderStatus);
+    const status=$('folder-status');
+    if(status)render();
+  }
+}
+function folderDialog(){
+  folderAllowed();
+  openDialog('Automatic folder backups',
+    notice('Choose a private folder. ShopX keeps your passphrase in memory until you stop, reload, switch companies or close this page. Keep it separately to restore. Files are never automatically deleted.')+
+    form('folder-start',panelGrid([
+      field('Backup passphrase',input('pass',{type:'password',required:true,max:256,extra:'minlength="12" autocomplete="new-password"'})),
+      field('Confirm passphrase',input('confirm',{type:'password',required:true,max:256,extra:'minlength="12" autocomplete="new-password"'}))
+    ]),'Choose folder and start'));
+}
+async function beginFolder(data,element){
+  folderAllowed();
+  requireThat(data.pass===data.confirm&&data.pass.length>=12&&data.pass.length<=256,'Use matching passphrases of 12 to 256 characters.');
+  const selected=company.id;
+  const directory=await window.showDirectoryPicker({mode:'readwrite'});
+  if(!element.isConnected||!dialog.open||selected!==company.id)return;
+  folderAllowed();
+  stopFolder();
+  const session={company:selected,writer:folderVersions(directory,data.pass,validateWorkspace)};
+  folderSession=session;
+  folderStatus='Checking first backup…';
+  closeDialog();
+  render();
+  session.timer=setInterval(()=>void folderTick(session),15*60*1000);
+  await folderTick(session);
+}
+async function folderSnapshot(){
+  if(shared)return teamRequest('./api/team/backup-version');
+  const {workspace,company:source}=await localRequest('./api/workspace');
+  requireThat(source.id===company.id,'Company changed.');
+  return {workspace,scope:source.id};
+}
 function settings() {
   const roleRows=state.roles.map(r=>cell(esc(r.name))+cell(esc(r.permissions.join(', ')))+
     cell(actions([button('Edit','edit-role',{id:r.id,kind:'flat'}),button('Preview','preview-role',{id:r.id,kind:'flat'})])));
   const legacy=legacyBackup();
   return title('Settings',shared?'Manage your shared company, staff and backups.':'Manage companies, backups and module roles.',shared?button('Manage staff','team-staff',{kind:'primary'}):button('Companies','companies',{kind:'primary'}))+
+    folderPanel()+
     panel(panelHead('Store profile','Receipt headers are saved with each issued receipt.')+
       form('store',panelGrid([field('Store name',input('name',{value:state.store.name,required:true})),
         field('Tax registration ID',input('taxId',{value:state.store.taxId,max:40})),field('Address',input('address',{value:state.store.address,max:300})),
@@ -1017,6 +1101,7 @@ async function confirmSales({paid},element){
   }finally{working=false;}
 }
 const formHandlers = {
+  'folder-start':beginFolder,
   'sales-preview':previewSales,
   'sales-confirm':confirmSales,
   ...expert.forms,
@@ -1451,6 +1536,9 @@ document.addEventListener('keydown',e=>{
   }
 });
 const uiActions = {
+  'folder-open':folderDialog,
+  'folder-check':()=>folderTick(folderSession),
+  'folder-stop'(){stopFolder();render();},
   'sales-open':transferDialog,
   'sales-download'(index){
     requireSaleOwner();
@@ -1562,6 +1650,7 @@ const uiActions = {
     catch{toast('Copy the selected link to share it.');}
   },
   async 'team-signout'(){
+    stopFolder();
     await teamRequest('./api/auth/logout','{}');
     clearCart(); pendingWrite=null; pendingBackup=null; pendingCatalogue=null; access=null; teamLoginNeeded=true;
     closeDialog(); $('content').replaceChildren();
@@ -1752,7 +1841,7 @@ const uiActions = {
   'edit-role':r=>roleDialog(state.roles.find(row=>row.id===r)),
   'preview-role'(r) {
     permitted('settings');
-    role=r; clearCart(); closeDialog();
+    stopFolder();role=r; clearCart(); closeDialog();
     const first=links.flatMap(([,items])=>items).find(([path])=>allowed(path));
     location.hash=first?.[0]||'about'; render();
   },
@@ -1790,6 +1879,7 @@ function companyDialog() {
     '<div class="layout-gap">'+panelHead('Start a separate company')+form('company-create',field('Company name',input('name',{required:true})),'Create company')+'</div>');
 }
 async function activateCompany() {
+  stopFolder();
   pendingWrite=null; role=''; clearCart(); closeDialog(); expert.reset(); reportPeriod={from:'',through:''};
   if (route()!=='overview') location.hash='overview';
   await refresh();

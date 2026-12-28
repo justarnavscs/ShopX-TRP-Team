@@ -165,3 +165,59 @@ export async function verifiedBackup(workspace,pass,validate,remote=null) {
   if(JSON.stringify(restored)!==expected)throw new Error('Backup verification failed. Keep your previous backup.');
   return raw;
 }
+
+// Each session owns one directory handle and one passphrase in memory.
+// The caller owns the timer and must cancel on workspace or access changes.
+export function folderVersions(directory,passphrase,validate) {
+  let active=true,busy=false,binding,last=-1;
+  const check=()=>{if(!active)throw new Error('Backup session ended.');};
+  function stop(){active=false;passphrase='';directory=null;}
+  return {
+    stop,
+    async save(read){
+      check();
+      if(busy)return;
+      busy=true;
+      try {
+        const {workspace,scope}=await read();
+        check();
+        if(typeof scope!=='string'||!scope||binding!==undefined&&scope!==binding)
+          throw new Error('Workspace or session changed.');
+        binding=scope;
+        const rev=workspace.rev;
+        if(!Number.isSafeInteger(rev)||rev<0||rev<last)throw new Error('Unexpected workspace revision.');
+        if(last===rev)return;
+        const raw=await verifiedBackup(workspace,passphrase,validate);
+        check();
+        const suffix=Array.from(rnd(12),n=>n.toString(16).padStart(2,'0')).join('');
+        const name='ShopX-'+new Date().toISOString().replaceAll(':','-')+'-'+suffix+'.json';
+        // Never intentionally replace a previous version, including on a name collision.
+        try {
+          await directory.getFileHandle(name);
+          throw new Error('Backup name already exists.');
+        }catch(error){if(error.name!=='NotFoundError')throw error;}
+        check();
+        const file=await directory.getFileHandle(name,{create:true});
+        check();
+        const stream=await file.createWritable();
+        try {
+          check();
+          await stream.write(raw);
+          check();
+          await stream.close();
+        }catch(error){
+          try{await stream.abort();}catch{}
+          throw error;
+        }
+        check();
+        const saved=await file.getFile();
+        if(saved.size!==encoder.encode(raw).byteLength||await saved.text()!==raw)
+          throw new Error('The saved backup did not match the verified copy.');
+        check();
+        last=rev;
+        return {name,rev};
+      }catch(error){stop();throw error;}
+      finally{busy=false;}
+    }
+  };
+}
