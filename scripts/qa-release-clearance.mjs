@@ -13,6 +13,11 @@ const suffixes = ['.exe','.dmg','.deb','.AppImage','.apk'];
 const must = (x,m) => { if (!x) throw new Error(m); };
 const id = x => Number.isSafeInteger(x) && x > 0;
 const hash = x => createHash('sha256').update(x).digest('hex');
+function showReceiptHash(raw, emit=console.log) {
+  const digest=hash(raw);
+  emit('Receipt SHA-256: '+digest);
+  return digest;
+}
 const gateIssue = repo => repo.endsWith('-Team') ? 4 : 8;
 const expectedJobs = repo => repo.endsWith('-Team') ? ['team-host (windows-latest)','team-host (macos-latest)','team-host (ubuntu-latest)','verify'] : ['verify','browser (chromium)','browser (webkit)','browser (firefox)'];
 
@@ -102,7 +107,12 @@ async function selfTest() {
   const run={id:34,head_sha:candidate,head_branch:'main',event:'push',status:'completed',conclusion:'success',path:'.github/workflows/verify.yml'};
   const jobs={total_count:4,jobs:expectedJobs(repo).map(name=>({name,status:'completed',conclusion:'success'}))};
   const h=hash(JSON.stringify(r)), comment={id:56,user:{login:'justarnavscs'},author_association:'OWNER',issue_url:'https://api.github.com/repos/'+repo+'/issues/8',body:'APPROVE SHOPX RELEASE '+repo+' '+h};
+  const messages=[];
+  assert.equal(showReceiptHash(Buffer.from('abc'),x=>messages.push(x)),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  assert.deepEqual(messages,['Receipt SHA-256: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad']);
+  assert.notEqual(showReceiptHash(Buffer.from('abc\n'),()=>{}),messages[0].slice(17));
   validateReceipt(r,repo);validateRemote(r,repo,h,release,assets,tag,ancestry,run,jobs,comment);
+  assert.throws(()=>validateRemote(r,repo,h,release,assets,tag,ancestry,run,jobs,{...comment,body:''}),/Owner approval does not match/);
   for (const bad of [{...r,status:'pending'},{...r,tag:'v1.0.0-preview.1'},{...r,assets:r.assets.slice(1)},{...r,evidence:r.evidence.slice(1)},{...r,other_edition_sha:''}]) assert.throws(()=>validateReceipt(bad,repo));
   const remote=[release,assets,tag,ancestry,run,jobs,comment];
   const negatives=[[0,{...release,draft:false}],[1,assets.slice(1)],[1,[{...assets[0],digest:'sha256:'+'d'.repeat(64)},...assets.slice(1)]],[2,{sha:'d'.repeat(40)}],[3,{status:'diverged'}],[4,{...run,head_sha:'d'.repeat(40)}],[5,{...jobs,jobs:jobs.jobs.map((j,i)=>i?j:{...j,conclusion:'skipped'})}],[6,{...comment,body:'wrong'}]];
@@ -141,23 +151,32 @@ else {
     must(process.env.GITHUB_REF==='refs/heads/main','Clearance must run on trusted main');
     const now = new Date(); const india = new Date(now.getTime()+330*60000).toISOString().slice(0,10);
     if(process.env.GITHUB_EVENT_NAME==='schedule') must(india==='2027-01-19','Scheduled clearance is valid on release date only');
-    const raw=readFileSync('docs/release-gate-receipt.json','utf8');
-    const r=JSON.parse(raw);validateReceipt(r,repo);
-    const receiptHash=hash(raw);
-    const release=api(repo,'releases/'+r.release_id);
-    const assets=api(repo,'releases/'+r.release_id+'/assets?per_page=100');
-    const tag=api(repo,'commits/'+encodeURIComponent(r.tag));
-    const ancestry=api(repo,'compare/'+r.candidate_sha+'...main');
-    const run=api(repo,'actions/runs/'+r.verify_run_id);
-    const jobs=api(repo,'actions/runs/'+r.verify_run_id+'/jobs?per_page=100');
-    const comment=api(repo,'issues/comments/'+r.approval_comment_id);
-    validateRemote(r,repo,receiptHash,release,assets,tag,ancestry,run,jobs,comment);
+    const raw=readFileSync('docs/release-gate-receipt.json');
+    const r=JSON.parse(raw.toString('utf8'));validateReceipt(r,repo);
+    // Print only the digest for phone users, even if the required approval is missing.
+    // The actual gate still checks the owner comment and fails closed.
+    const receiptHash=showReceiptHash(raw);
+    const remote=()=>[
+      api(repo,'releases/'+r.release_id),
+      api(repo,'releases/'+r.release_id+'/assets?per_page=100'),
+      api(repo,'commits/'+encodeURIComponent(r.tag)),
+      api(repo,'compare/'+r.candidate_sha+'...main'),
+      api(repo,'actions/runs/'+r.verify_run_id),
+      api(repo,'actions/runs/'+r.verify_run_id+'/jobs?per_page=100'),
+      api(repo,'issues/comments/'+r.approval_comment_id)
+    ];
+    const initial=remote();
+    validateRemote(r,repo,receiptHash,...initial);
+    const assets=initial[1];
     let manifest;
     for(const a of r.assets) {
       const value=await downloadAsset(repo,assets.find(x=>x.name===a.name),a);
       if(a.name==='SHA256SUMS.txt')manifest=value;
     }
     verifyManifest(manifest,r.assets);
+    const final=remote();
+    validateRemote(r,repo,receiptHash,...final);
+    for(const a of assets) must(final[1].some(x=>x.id===a.id && x.name===a.name),'Asset identity changed during verification');
     console.log('Verified draft clearance for '+ repo+' '+r.candidate_sha+' '+r.tag+'. No release published. Recheck both editions before manual promotion.');
   } catch(e) { console.error('BLOCKED: release clearance failed. '+e.message);process.exitCode=1; }
 }
