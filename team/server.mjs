@@ -370,12 +370,19 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       }
       if(p==='/api/team/import'){
         mustOwner(user);
-        const current=read();
-        if(current.rev!==0||get('SELECT 1 FROM receipts LIMIT 1')) bad(409,'Restore a backup only before entering any shared-company records.');
-        const next=dataBackup(valid(migrate(structuredClone(v.workspace))));
-        if(next.demo||next.invoices.some(b=>b.demo)) bad(422,'Choose a backup from a real company.');
-        saleReferences(next);
-        next.rev=current.rev+1;next.members=[];save(next);return json(res,200,snapshot(next,user));
+        const restored=inTx(()=>{
+          const current=read();
+          if(current.rev!==0||get('SELECT 1 FROM receipts LIMIT 1'))
+            bad(409,'Restore a backup only before entering any shared-company records.');
+          const next=dataBackup(valid(migrate(structuredClone(v.workspace))));
+          if(next.demo||next.invoices.some(b=>b.demo)) bad(422,'Choose a backup from a real company.');
+          saleReferences(next);
+          next.rev=current.rev+1;
+          next.members=[];
+          save(next);
+          return snapshot(next,user);
+        });
+        return json(res,200,restored);
       }
       if(p==='/api/query'){
         mustOwner(user);const s=read(),access=accessOf(user);

@@ -534,14 +534,19 @@ test('encrypted recovery into a fresh Team database preserves sales and stock ac
   }
   await target.restart();
   assert.deepEqual((await target.owner('/api/workspace')).body.workspace,before);
-  assert.equal((await restore(workspace)).status,200);
+  const alternate=structuredClone(workspace);
+  alternate.store.name='Competing synthetic snapshot';
+  const candidates=[workspace,alternate];
+  const outcomes=await Promise.all(candidates.map(restore));
+  assert.deepEqual(outcomes.map(result=>result.status).sort(),[200,409]);
+  const winner=candidates[outcomes.findIndex(result=>result.status===200)];
   await target.restart();
   assert.equal((await restore(workspace)).status,409);
   const recovered=(await target.owner('/api/team/backup')).body.workspace;
   assert.equal(recovered.products[0].stock,3);
   assert.equal(recovered.invoices[0].total,21000);
   assert.ok(recovered.journal.length);
-  assert.deepEqual(recovered,{...original,rev:1});
+  assert.deepEqual(recovered,{...winner,rev:1});
 });
 
 import {readFile} from 'node:fs/promises';

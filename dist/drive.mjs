@@ -9,6 +9,8 @@ export const plainBackupFileLimit=20_000_000;
 const format=encryptedBackupFormat;
 const bytesLimit=plainBackupFileLimit;
 const timeout=30_000;
+const validFileId=id=>typeof id==='string'&&/^[\w-]{1,150}$/.test(id);
+const validRevision=revision=>typeof revision==='string'&&revision.length>0&&revision.length<=512;
 export const driveClientIdKey='shopx-drive-client-id';
 export const validClientId=id=>/^[a-z0-9-]+\.apps\.googleusercontent\.com$/i.test(id);
 let sdk, token='', expires=0;
@@ -85,8 +87,7 @@ export function connectDrive(clientId) {
   });
 }
 export function createDriveApi(getToken,fetcher=globalThis.fetch) {
-  async function call(url,options={}) {
-    const access=getToken();
+  async function call(url,options={},access=getToken()) {
     if (!access) throw new Error('Connect Google Drive to continue.');
     const headers=new Headers(options.headers);
     headers.set('Authorization','Bearer '+access);
@@ -95,14 +96,22 @@ export function createDriveApi(getToken,fetcher=globalThis.fetch) {
     if (!response.ok) throw new Error('Google Drive could not complete this operation (HTTP '+response.status+').');
     return response;
   }
+  async function download(fileId,access) {
+    if(!validFileId(fileId))throw new Error('Choose a valid backup file.');
+    const response=await call(api+'/drive/v3/files/'+fileId+'?alt=media',{cache:'no-store'},access);
+    if(Number(response.headers.get('content-length'))>27_000_000) throw new Error('This backup exceeds the supported size.');
+    const body=await response.text();
+    if(body.length>27_000_000)throw new Error('This backup exceeds the supported size.');
+    return body;
+  }
   return {
     async listPage(pageToken="") {
       const url=new URL(api+'/drive/v3/files');
       url.search=new URLSearchParams({q:"trashed = false and appProperties has { key='shopx' and value='"+marker+"' }",
-        spaces:'drive',orderBy:'createdTime desc',pageSize:50,fields:'nextPageToken,files(id,name,createdTime,size)'});
+        spaces:'drive',orderBy:'createdTime desc',pageSize:50,fields:'nextPageToken,files(id,name,createdTime,size,headRevisionId)'});
       if(pageToken)url.searchParams.set('pageToken',pageToken);
       const page=await (await call(url)).json();
-      if(!Array.isArray(page?.files)||page.files.some(f=>typeof f?.id!=='string'||!/^[\w-]{1,150}$/.test(f.id)||typeof f.name!=='string')||
+      if(!Array.isArray(page?.files)||page.files.some(f=>!validFileId(f?.id)||typeof f.name!=='string'||!validRevision(f.headRevisionId))||
         (page.nextPageToken!=null&&typeof page.nextPageToken!=='string'))
         throw new Error('Drive returned incomplete backup history. Reopen the list to retry.');
       return {files:page.files,next:page.nextPageToken||''};
@@ -129,13 +138,29 @@ export function createDriveApi(getToken,fetcher=globalThis.fetch) {
       if(session.origin!==api||!session.pathname.startsWith('/upload/drive/v3/files')) throw new Error('Google Drive did not return a valid upload session.');
       return (await call(session,{method:'PUT',headers:{'Content-Type':'application/json'},body:bytes})).json();
     },
-    async download(fileId) {
-      if(!/^[\w-]{1,150}$/.test(fileId))throw new Error('Choose a valid backup file.');
-      const response=await call(api+'/drive/v3/files/'+fileId+'?alt=media');
-      if(Number(response.headers.get('content-length'))>27_000_000) throw new Error('This backup exceeds the supported size.');
-      const body=await response.text();
-      if (body.length>27_000_000) throw new Error('This backup exceeds the supported size.');
-      return body;
+    download,
+    async downloadVersion(file) {
+      if(!validFileId(file?.id)||!validRevision(file.headRevisionId))
+        throw new Error('Reopen Drive history and select a backup version.');
+      const access=getToken();
+      const url=api+'/drive/v3/files/'+file.id+'?fields=id,headRevisionId,trashed,appProperties';
+      const checkConnection=()=>{
+        if(getToken()!==access)throw new Error('Drive connection changed. Reopen Drive history.');
+      };
+      // Compare the selected content revision before and after the media read.
+      // A newer copy must be selected explicitly, even if it decrypts successfully.
+      async function checkVersion(){
+        checkConnection();
+        const current=await (await call(url,{cache:'no-store'},access)).json();
+        checkConnection();
+        if(current?.id!==file.id||current.trashed!==false||current.appProperties?.shopx!==marker||
+          current.headRevisionId!==file.headRevisionId)
+          throw new Error('This Drive backup changed. Reopen Drive history and select the copy again.');
+      }
+      await checkVersion();
+      const raw=await download(file.id,access);
+      await checkVersion();
+      return raw;
     }
   };
 }

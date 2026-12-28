@@ -27,11 +27,11 @@ test('Google Drive saves and finds ShopX files through authenticated, scoped req
     if (path.includes('uploadType=multipart')) {
       assert.match(options.body,/shopx-trp-encrypted-v1/);
       assert.match(options.body,/"encrypted":"result"/);
-      return Response.json({id,name:'Demo encrypted backup'});
+      return Response.json({id,name:'Demo encrypted backup',headRevisionId:'revision-1'});
     }
     if (path.includes('alt=media')) return new Response('{"encrypted":"result"}');
     assert.match(path,/appProperties/);
-    return Response.json({files:[{id,name:'Demo encrypted backup'}]});
+    return Response.json({files:[{id,name:'Demo encrypted backup',headRevisionId:'revision-1'}]});
   });
   assert.equal((await drive.save('{"encrypted":"result"}')).id,id);
   assert.equal((await drive.list())[0].id,id);
@@ -100,7 +100,7 @@ test('Drive history uses opaque page tokens and permits retry after an interrupt
     if(!url.searchParams.has('pageToken'))return Response.json({files:[],nextPageToken:token});
     assert.equal(url.searchParams.get('pageToken'),token);
     if(fail){fail=false;return new Response('',{status:503});}
-    return Response.json({files:[{id:'old-copy',name:'Older version',size:'42'}]});
+    return Response.json({files:[{id:'old-copy',name:'Older version',size:'42',headRevisionId:'old-revision'}]});
   });
   const first=await drive.listPage();
   await assert.rejects(drive.listPage(first.next),/503/);
@@ -111,4 +111,34 @@ test('Drive history uses opaque page tokens and permits retry after an interrupt
 test('incomplete Drive history is not presented as an empty archive',async()=>{
   const drive=createDriveApi(()=> 'synthetic',async()=>Response.json({files:[{name:'missing id'}]}));
   await assert.rejects(drive.listPage(),/incomplete/);
+});
+
+test('Drive restore uses the selected revision and refuses changes before or during download',async()=>{
+  const chosen={id:'backup-file',headRevisionId:'listed-revision'};
+  for(const scenario of ['stable','replaced-before','replaced-during','trashed','unmarked','connection-changed']){
+    let access='synthetic', reads=0, metadata=0;
+    const drive=createDriveApi(()=>access,async (url,options)=>{
+      const request=new URL(url);
+      assert.equal(options.cache,'no-store');
+      assert.equal(request.pathname,'/drive/v3/files/'+chosen.id);
+      assert.equal(options.headers.get('authorization'),'Bearer synthetic');
+      if(request.searchParams.get('alt')==='media'){
+        reads++;
+        if(scenario==='connection-changed')access='new-session';
+        return new Response('mock encrypted file');
+      }
+      metadata++;
+      const replaced=scenario==='replaced-before'||(scenario==='replaced-during'&&metadata===2);
+      return Response.json({
+        id:chosen.id,
+        headRevisionId:replaced?'new-revision':chosen.headRevisionId,
+        trashed:scenario==='trashed',
+        appProperties:scenario==='unmarked'?{}:{shopx:'shopx-trp-encrypted-v1'}
+      });
+    });
+    if(scenario==='stable')assert.equal(await drive.downloadVersion(chosen),'mock encrypted file');
+    else await assert.rejects(drive.downloadVersion(chosen),/changed/);
+    assert.equal(reads,['stable','replaced-during','connection-changed'].includes(scenario)?1:0);
+    assert.equal(metadata,['stable','replaced-during'].includes(scenario)?2:1);
+  }
 });

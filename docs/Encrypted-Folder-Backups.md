@@ -23,3 +23,7 @@ Earlier versions recorded SKU codes on stock movements without permanent product
 ## Shared company
 
 Only a signed-in owner can create automatic versions. Files go to the folder on the owner's browser device. Changing login sessions stops the next save. Use a fresh Team host with its own empty data directory for each test and import as its owner. Saved business records exclude staff credentials, sessions and merchant configuration. Reconfigure these independently. Shared Team Drive transfer remains manual.
+
+## Review a Drive copy
+
+In a local workspace with Google Drive connected, open backup history and select the copy you want. If the selected file was replaced, moved to Trash, or changed during download, ShopX stops before the import review. Reopen history to choose the current copy or an earlier backup file. Restoring an accepted copy creates a separate local company. Shared Team recovery uses the encrypted file in Settings on an empty Team host.
