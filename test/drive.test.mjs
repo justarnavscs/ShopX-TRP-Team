@@ -90,3 +90,25 @@ test('invalid and demo snapshots stop before upload',async()=>{
   }
   assert.equal(uploads,0);
 });
+
+test('Drive history uses opaque page tokens and permits retry after an interrupted page',async()=>{
+  const token='opaque /+=?&';
+  let fail=true;
+  const drive=createDriveApi(()=> 'synthetic',async url=>{
+    assert.match(url.searchParams.get('fields'),/nextPageToken/);
+    assert.equal(url.searchParams.get('orderBy'),'createdTime desc');
+    if(!url.searchParams.has('pageToken'))return Response.json({files:[],nextPageToken:token});
+    assert.equal(url.searchParams.get('pageToken'),token);
+    if(fail){fail=false;return new Response('',{status:503});}
+    return Response.json({files:[{id:'old-copy',name:'Older version',size:'42'}]});
+  });
+  const first=await drive.listPage();
+  await assert.rejects(drive.listPage(first.next),/503/);
+  const old=await drive.listPage(first.next);
+  assert.equal(old.files[0].id,'old-copy');
+  assert.equal(old.next,'');
+});
+test('incomplete Drive history is not presented as an empty archive',async()=>{
+  const drive=createDriveApi(()=> 'synthetic',async()=>Response.json({files:[{name:'missing id'}]}));
+  await assert.rejects(drive.listPage(),/incomplete/);
+});

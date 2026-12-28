@@ -96,11 +96,19 @@ export function createDriveApi(getToken,fetcher=globalThis.fetch) {
     return response;
   }
   return {
-    async list() {
+    async listPage(pageToken="") {
       const url=new URL(api+'/drive/v3/files');
       url.search=new URLSearchParams({q:"trashed = false and appProperties has { key='shopx' and value='"+marker+"' }",
-        spaces:'drive',orderBy:'createdTime desc',pageSize:50,fields:'files(id,name,createdTime,size)'});
-      return (await (await call(url)).json()).files||[];
+        spaces:'drive',orderBy:'createdTime desc',pageSize:50,fields:'nextPageToken,files(id,name,createdTime,size)'});
+      if(pageToken)url.searchParams.set('pageToken',pageToken);
+      const page=await (await call(url)).json();
+      if(!Array.isArray(page?.files)||page.files.some(f=>typeof f?.id!=='string'||!/^[\w-]{1,150}$/.test(f.id)||typeof f.name!=='string')||
+        (page.nextPageToken!=null&&typeof page.nextPageToken!=='string'))
+        throw new Error('Drive returned incomplete backup history. Reopen the list to retry.');
+      return {files:page.files,next:page.nextPageToken||''};
+    },
+    async list() {
+      return (await this.listPage()).files;
     },
     async save(backup) {
       const name='ShopX '+new Date().toISOString().slice(0,19).replaceAll(':','-')+'.json';

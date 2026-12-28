@@ -1575,6 +1575,8 @@ const uiActions = {
   },
   'drive-disconnect'() {disconnectDrive();return driveDialog();},
   'drive-select':restoreDriveDialog,
+  'drive-older':()=>showDrivePage(1),
+  'drive-newer':()=>showDrivePage(-1),
   async 'company-switch'(id) { requireThat(!role&&!working,'Exit the role preview before changing companies.'); await pickCompany(id); await activateCompany(); },
   'khata-review':khataReview,
   'khata-copy':khataCopy,
@@ -2051,8 +2053,45 @@ async function driveDialog() {
     }
   }
 }
+let driveHistory;
+function historyTable({files,next},index){
+  const rows=files.map(file=>{
+    const created=Date.parse(file.createdTime);
+    const size=Number(file.size);
+    return cell(esc(file.name))+
+      cell(Number.isFinite(created)?esc(new Date(created).toLocaleString()):'—')+
+      cell(file.size!=null&&Number.isSafeInteger(size)&&size>=0?esc(size.toLocaleString())+' B':'—')+
+      cell(button('Restore','drive-select',{id:file.id,kind:'flat'}));
+  });
+  return table(['Backup','Created','Size','Action'],rows,next||index?'No copies on this page.':'No ShopX backups in this connection.')+
+    '<div class="actions">'+(index?button('Newer backups','drive-newer',{kind:'flat'}):'')+
+    '<span role="status">Page '+(index+1)+'</span>'+(next?button('Older backups','drive-older',{kind:'flat'}):'')+'</div>';
+}
+async function showDrivePage(direction){
+  permitted('settings');
+  const history=driveHistory, panel=$('drive-history');
+  if(!panel||!history||history.loading)return;
+  const index=history.index+direction;
+  if(index<0||!history.tokens[index]&&index!==0)return;
+  history.loading=true;
+  panel.setAttribute('aria-busy','true');
+  try {
+    const page=await drive.listPage(history.tokens[index]);
+    if(!panel.isConnected||history!==driveHistory||!dialog.open)return;
+    if(page.next&&history.tokens.slice(0,index+1).includes(page.next))
+      throw new Error('Drive repeated a page. Reopen the list to refresh it.');
+    history.tokens.splice(index+1,Infinity,page.next);
+    history.index=index;
+    panel.innerHTML=historyTable(page,index);
+    panel.focus();
+  } finally {
+    panel.removeAttribute('aria-busy');
+    history.loading=false;
+  }
+}
 async function driveBackups() {
-  const backups=await drive.list();
+  const page=await drive.listPage();
+  driveHistory={index:0,tokens:['',page.next],loading:false};
   openDialog('Google Drive backups','<div class="stack">'+
     panelHead('Encrypted backups',state.store.name,button('Disconnect','drive-disconnect',{kind:'flat'}))+
     form('drive-save',panelGrid([
@@ -2060,13 +2099,13 @@ async function driveBackups() {
       field('Confirm passphrase',input('confirm',{type:'password',required:true,max:256,extra:'minlength="12" autocomplete="new-password"'}))
     ]),'Encrypt and upload')+
     panelHead('Restore from Google Drive','Restores open as separate companies.')+
-    table(['Backup','Action'],backups.map(b=>cell(esc(b.name))+cell(button('Restore','drive-select',{id:b.id,kind:'flat'}))),'No ShopX backups in this connection.')+
+    '<div id="drive-history" tabindex="-1">'+historyTable(page,0)+'</div>'+
     '</div>');
 }
 function restoreDriveDialog(id) {
   selectedDriveBackup=id;
   openDialog('Restore an encrypted backup',form('drive-restore',
-    field('Backup passphrase',input('pass',{type:'password',required:true,max:256,extra:'autocomplete="current-password"'})),'Restore as a new company'));
+    field('Backup passphrase',input('pass',{type:'password',required:true,max:256,extra:'autocomplete="current-password"'})),'Review encrypted backup'));
 }
 
 applyRouteFilter();
