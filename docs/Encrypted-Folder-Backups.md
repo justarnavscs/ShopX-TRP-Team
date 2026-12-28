@@ -27,3 +27,5 @@ Only a signed-in owner can create automatic versions. Files go to the folder on 
 ## Review a Drive copy
 
 In a local workspace with Google Drive connected, open backup history and select the copy you want. If the selected file was replaced, moved to Trash, or changed during download, ShopX stops before the import review. Reopen history to choose the current copy or an earlier backup file. Restoring an accepted copy creates a separate local company. Shared Team recovery uses the encrypted file in Settings on an empty Team host.
+
+A Drive upload is considered verified only after its newly created file ID and content revision are checked before and after a bounded media download. A reconnect, account change, version replacement, or incomplete readback stops verification. Keep the earlier verified backup; do not rely on the unverified upload. Drive uploads remain separate immutable-by-ShopX copies, not bidirectional live sync; Google Drive itself can still modify or delete them.
