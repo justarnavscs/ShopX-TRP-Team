@@ -85,13 +85,13 @@ class Emulator:
             time.sleep(.3)
         raise RuntimeError("Expected app UI was not found: " + description)
 
-    def find_label(self, label, *, contains=False, control=False):
+    def find_label(self, label, *, contains=False, control=False, seconds=40):
         def matches(node):
             return any((label.casefold() in value.casefold() if contains else label.casefold() == value.casefold())
                        for value in (node.get("text", ""), node.get("content-desc", "")))
         return self.wait(lambda ns: next((n for n in ns if matches(n) and centre(n) and
                           (not control or n.get("clickable") == "true" or
-                           n.get("class") == "android.widget.Button")), None), label)
+                           n.get("class") == "android.widget.Button")), None), label, seconds=seconds)
 
     def editors(self, count):
         def visible(nodes):
@@ -187,7 +187,23 @@ def run_team(device, activity, ready):
     # Refetch both fields: the native keyboard may reposition the second field.
     device.fill_empty(device.editors(2)[1], data["staffPassword"])
     device.tap(device.find_label("Sign in to ShopX", control=True))
-    device.find_label("Point of sale")
+    try:
+        device.find_label("Point of sale", seconds=60)
+    except RuntimeError:
+        # WebView navigation can briefly leave the sign-in page visible after
+        # the native tap. Retry only when the bounded sign-in control is still
+        # present; never bypass TLS or inject credentials into the page.
+        labels = []
+        for node in device.ui():
+            value = node.get("text", "") or node.get("content-desc", "")
+            if value and value not in labels:
+                labels.append(value)
+        print("Team Android UI labels after sign-in wait: " + " | ".join(labels[:80]))
+        if any(value.casefold() == "sign in to shopx" for value in labels):
+            device.tap(device.find_label("Sign in to ShopX", control=True))
+            device.find_label("Point of sale", seconds=60)
+        else:
+            raise
     device.tap(device.find_label(data["productName"], contains=True))
     # On a portrait AVD the catalogue and checkout stack vertically. Scroll the
     # real native WebView viewport to expose the checkout submit control.
