@@ -206,13 +206,21 @@ def run_team(device, activity, ready):
             raise
     device.tap(device.find_label(data["productName"], contains=True))
     # On a portrait AVD the catalogue and checkout stack vertically. Scroll the
-    # real native WebView viewport to expose the checkout submit control.
-    device.shell("input", "swipe", "540", "720", "540", "220", "500")
+    # real native WebView viewport in bounded steps until the submit control is
+    # visible; this avoids assuming one device-specific viewport height.
     try:
-        # WebView accessibility nodes may expose the button label as a text
-        # node rather than clickable=true. The exact label remains bounded to
-        # the visible app UI, so tap its center without trusting that flag.
-        device.tap(device.find_label("Issue receipt"))
+        for attempt in range(3):
+            try:
+                # WebView accessibility nodes may expose the button label as a
+                # text node rather than clickable=true. The exact label remains
+                # bounded to the visible app UI, so tap its center without
+                # trusting that flag.
+                device.tap(device.find_label("Issue receipt", seconds=8))
+                break
+            except RuntimeError:
+                if attempt == 2:
+                    raise
+                device.shell("input", "swipe", "540", "720", "540", "220", "500")
     except RuntimeError:
         labels = []
         for node in device.ui():
