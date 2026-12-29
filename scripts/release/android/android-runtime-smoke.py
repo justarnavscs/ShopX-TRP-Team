@@ -257,6 +257,8 @@ def run_team(device, activity, ready):
     device.launch(activity)
     device.find_label("Team server address")
     device.fill_empty(device.editors(1)[0], data["origin"])
+    require(device.editors(1)[0].get("text") == data["origin"],
+            "Trusted synthetic server address was not entered exactly.")
     device.tap(device.find_label("Connect securely", control=True))
     device.find_label("Sign in to ShopX")
     try:
@@ -370,6 +372,13 @@ def main():
         require(installed.splitlines()[-1] == "Success", "Fresh installation failed.")
         if args.edition == "team":
             run_team_boundaries(device, activity, args.team_ready)
+            # Independent positive trial with clean app state. Only this just-installed
+            # synthetic QA package on the preflight-checked disposable AVD is removed.
+            require(device.adb("uninstall", device.package, timeout=60).splitlines()[-1] == "Success",
+                    "Could not remove the disposable negative-test package.")
+            device.preflight()
+            require(device.adb("install", "--no-streaming", str(args.apk), timeout=90).splitlines()[-1] == "Success",
+                    "Fresh positive-test APK installation failed.")
             run_team(device, activity, args.team_ready)
         else:
             run_solo(device, activity)
