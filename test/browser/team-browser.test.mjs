@@ -407,3 +407,60 @@ test('owner folder backup checks overdue revisions when a visible tab resumes', 
   await page.evaluate(()=>{window.advanceBackupClock();window.dispatchEvent(new Event('focus'));});
   assert.equal(await page.evaluate(()=>window.copies.length),2);
 });
+
+ test('keyboard-only journal creation and persisted register',{timeout:45000},async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'shopx-keyboard-voucher-'));
+ const picker=createServer().listen(0,'127.0.0.1');await once(picker,'listening');const port=picker.address().port;await new Promise(r=>picker.close(r));
+ const origin='http://127.0.0.1:'+port;const app=createTeam({origin,directory:dir});app.server.listen(port,'127.0.0.1');await once(app.server,'listening');
+ const browser=await chromium.launch({headless:true,...(process.env.SHOPX_TEST_CHROMIUM?{executablePath:process.env.SHOPX_TEST_CHROMIUM}:{})});t.after(async()=>{await browser.close();await new Promise(r=>app.server.close(r));await rm(dir,{recursive:true,force:true});});
+ const page=await browser.newPage({viewport:{width:1366,height:844}});page.setDefaultTimeout(10000);
+ const setup=await page.request.post(origin+'/api/auth/setup',{headers:{Origin:origin},data:{code:app.setupCode,email:'keyboard@example.test',company:'Keyboard fixture',password}});assert.equal(setup.status(),200);
+ await page.goto(origin);await page.getByRole('heading',{name:'Working desk'}).waitFor();
+
+  const tabTo=async locator=>{
+    await locator.waitFor();
+    for(let i=0;i<90;i++){
+      if(await locator.evaluate(e=>e===document.activeElement))return;
+      await page.keyboard.press('Tab');
+    }
+    assert.fail('Cannot reach '+locator+' by keyboard');
+  };
+  const activate=async locator=>{await tabTo(locator);await page.keyboard.press('Enter');};
+  const choose=async(locator,label)=>{
+    await tabTo(locator);
+    await page.keyboard.press('Home');
+    for(let i=0;i<100;i++){
+      if(await locator.evaluate((e,t)=>e.selectedOptions[0]?.text.trim()===t,label))return;
+      await page.keyboard.press('ArrowDown');
+    }
+    assert.fail('Cannot reach ledger '+label+' by keyboard');
+  };
+  await activate(page.getByRole('link',{name:'Vouchers',exact:true}));
+  await activate(page.getByRole('button',{name:'New voucher',exact:true}));
+  const dialog=page.getByRole('dialog');
+  const narration=dialog.getByLabel('Narration',{exact:true});
+  await tabTo(narration);
+  await page.keyboard.type('Keyboard funding fixture');
+  const rows=dialog.locator('[data-voucher-line]');
+  await choose(rows.nth(0).locator('select[name=account]'),'Cash');
+  await tabTo(rows.nth(0).locator('input[name=amount]'));
+  await page.keyboard.type('125.50');
+  await choose(rows.nth(1).locator('select[name=account]'),'Capital');
+  await tabTo(rows.nth(1).locator('input[name=amount]'));
+  await page.keyboard.type('125.50');
+  assert.match(await dialog.locator('#posting-check').innerText(),/125[.]50/);
+  await activate(dialog.getByRole('button',{name:'Save voucher',exact:true}));
+  await dialog.getByText(/Keyboard funding fixture/).waitFor();
+  assert.match(await dialog.innerText(),/Cash[\s\S]*125[.]50[\s\S]*Capital[\s\S]*125[.]50/);
+  await page.evaluate(()=>{window.print=()=>{window.__voucherPrint=true;};});
+  await activate(dialog.getByRole('button',{name:'Print / save PDF',exact:true}));
+  assert.equal(await page.evaluate(()=>window.__voucherPrint),true);
+  await page.emulateMedia({media:'print'});
+  assert.equal(await dialog.isVisible(),true);
+  assert.match(await dialog.innerText(),/Keyboard funding fixture/);
+  await page.emulateMedia({media:'screen'});
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await page.getByText('Keyboard funding fixture',{exact:true}).waitFor();
+
+});

@@ -23,3 +23,9 @@
 - **Operations:** Decide who will maintain the server and certificates, apply security updates, monitor disk space and verify backups. Keep your original records until you have verified migration.
 
 The test suite reduces known regressions; it is not a claim that the software has no bugs or an independent production security audit.
+
+## Linux amd64 installed host candidate
+
+The draft GitHub workflow **Verify installed Team Linux DEB** builds an unsigned, non-publishing Debian package using the pinned Node 24.24.0 runtime (including upstream license). It installs the package on Ubuntu 24.04 and runs the actual `/usr/bin/shopx-trp-team` entry point as an ordinary user, without using the tool-cache Node in the host's PATH. It exercises setup, a synthetic sale, duplicate retry, encrypted data-only backup, rejection of inconsistent recovery, clean destination restore and restart comparison. This is a local host launcher, not a full native desktop client: open the printed HTTP loopback address in a browser. For LAN deployment follow the existing trusted TLS/private-IP instructions.
+
+The package installs no privileged service, does not start the host automatically, and does not place business data in package directories. Keep the default per-user private data directory or use an explicit private `SHOPX_DATA` path. Stop the host before upgrading or removing software; take and verify encrypted backups first. This workflow does not certify package signing, previous-release upgrade/rollback, physical printing, Windows/macOS/Android installers, or release clearance. A passing candidate is not a public release.
