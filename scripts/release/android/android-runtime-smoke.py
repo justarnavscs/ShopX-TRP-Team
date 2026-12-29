@@ -93,12 +93,12 @@ class Emulator:
                           (not control or n.get("clickable") == "true" or
                            n.get("class") == "android.widget.Button")), None), label, seconds=seconds)
 
-    def editors(self, count):
+    def editors(self, count, *, seconds=40):
         def visible(nodes):
             fields = [n for n in nodes if n.get("class") == "android.widget.EditText" and centre(n)]
             fields.sort(key=lambda n: centre(n)[1])
             return fields if len(fields) == count else None
-        return self.wait(visible, f"{count} visible editable field(s)")
+        return self.wait(visible, f"{count} visible editable field(s)", seconds=seconds)
 
     def tap(self, node):
         position = centre(node)
@@ -182,10 +182,10 @@ def run_team(device, activity, ready):
     device.fill_empty(device.editors(1)[0], data["origin"])
     device.tap(device.find_label("Connect securely", control=True))
     device.find_label("Sign in to ShopX")
-    first, _ = device.editors(2)
+    first, _ = device.editors(2, seconds=60)
     device.fill_empty(first, data["email"])
     # Refetch both fields: the native keyboard may reposition the second field.
-    device.fill_empty(device.editors(2)[1], data["staffPassword"])
+    device.fill_empty(device.editors(2, seconds=60)[1], data["staffPassword"])
     device.tap(device.find_label("Sign in to ShopX", control=True))
     try:
         device.find_label("Point of sale", seconds=60)
