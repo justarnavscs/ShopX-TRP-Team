@@ -110,6 +110,60 @@ class Emulator:
         self.tap(node)
         self.shell("input", "text", value)
 
+    def viewport(self, nodes):
+        # Use the native WebView bounds, clipped to the physical display.
+        # A fixed y=720 swipe can land in the keyboard or a different layout.
+        sizes = re.findall(r"(\d+)x(\d+)", self.shell("wm", "size"))
+        require(sizes, "Unable to determine emulator display size.")
+        width, height = map(int, sizes[-1])
+        views = []
+        for node in nodes:
+            if node.get("package") == self.package and node.get("class") == "android.webkit.WebView":
+                box = BOUNDS.fullmatch(node.get("bounds", ""))
+                if box:
+                    a,b,c,d = map(int, box.groups())
+                    rect = (max(0,a), max(0,b), min(width,c), min(height,d))
+                    if rect[2] > rect[0] and rect[3] > rect[1]:
+                        views.append(rect)
+        return max(views, key=lambda v:(v[2]-v[0])*(v[3]-v[1])) if views else (0,0,width,height)
+
+    def receipt_target(self):
+        """Bounded native scrolling only; do not submit until unique target found."""
+        for attempt in range(9):
+            nodes = self.ui()
+            require(self.is_visible_app(nodes), "Expected Team app during checkout.")
+            # Detect actual visible keyboard nodes, rather than stale IME service flags.
+            if any("inputmethod" in n.get("package", "").casefold() and centre(n) for n in nodes):
+                self.shell("input", "keyevent", "4")
+                time.sleep(.5)
+                nodes = self.ui()
+                require(self.is_visible_app(nodes), "Team app disappeared after keyboard dismissal.")
+                require(not any("inputmethod" in n.get("package", "").casefold() and centre(n) for n in nodes),
+                        "Native keyboard still covers checkout; refusing to swipe or submit.")
+            left, top, right, bottom = self.viewport(nodes)
+            candidates = {}
+            for n in nodes:
+                if (n.get("package") == self.package and n.get("enabled") == "true" and
+                    "issue receipt" in (n.get("text","").casefold(),n.get("content-desc","").casefold())):
+                    pt = centre(n)
+                    if pt and left+8 <= pt[0] <= right-8 and top+8 <= pt[1] <= bottom-8:
+                        candidates[pt] = n
+            if len(candidates) == 1:
+                return next(iter(candidates.values()))
+            require(not candidates, "Ambiguous visible receipt submit controls; refusing to tap.")
+            if attempt == 8:
+                bounds = [n.get("bounds", "") for n in nodes if n.get("package") == self.package and
+                          "issue receipt" in (n.get("text","").casefold(),n.get("content-desc","").casefold())]
+                print(f"Receipt target bounds={bounds}; native viewport={(left,top,right,bottom)}")
+                break
+            x = left+(right-left)//2
+            y1 = top+int((bottom-top)*.84)
+            y2 = top+int((bottom-top)*.22)
+            require(y1-y2 >= 100, "Native viewport too small to scroll safely.")
+            self.shell("input", "swipe", str(x), str(y1), str(x), str(y2), "400")
+            time.sleep(.6)
+        raise RuntimeError("Receipt submit not uniquely visible after bounded native scrolling.")
+
     def close(self):
         with contextlib.suppress(subprocess.SubprocessError):
             self.adb("shell", "rm", "-f", self.xml, check=False)
@@ -205,22 +259,9 @@ def run_team(device, activity, ready):
         else:
             raise
     device.tap(device.find_label(data["productName"], contains=True))
-    # On a portrait AVD the catalogue and checkout stack vertically. Scroll the
-    # real native WebView viewport to expose the checkout submit control.
-    device.shell("input", "swipe", "540", "720", "540", "220", "500")
-    try:
-        # WebView accessibility nodes may expose the button label as a text
-        # node rather than clickable=true. The exact label remains bounded to
-        # the visible app UI, so tap its center without trusting that flag.
-        device.tap(device.find_label("Issue receipt"))
-    except RuntimeError:
-        labels = []
-        for node in device.ui():
-            value = node.get("text", "") or node.get("content-desc", "")
-            if value and value not in labels:
-                labels.append(value)
-        print("Team Android UI labels at checkout failure: " + " | ".join(labels[:80]))
-        raise
+    # A native portrait WebView may expose offscreen labels with zero bounds.
+    # Scroll the actual viewport, then submit exactly once.
+    device.tap(device.receipt_target())
     device.find_label("Receipt SX-00001")
     after = owner_state(data, url)
     require(len(after["invoices"]) == 1 and after["invoices"][0]["total"] == data["totalPaise"],
@@ -230,6 +271,7 @@ def run_team(device, activity, ready):
     device.shell("am", "force-stop", device.package)
     device.launch(activity)
     device.find_label("Point of sale")
+    require(owner_state(data, url) == after, "Shared company changed after client restart.")
     print("PASS Team emulator: exact APK, TLS sign-in, cashier receipt, shared owner stock, restart.")
 
 
