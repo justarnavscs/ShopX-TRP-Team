@@ -193,7 +193,10 @@ def run_team(device, activity, ready):
     # real native WebView viewport to expose the checkout submit control.
     device.shell("input", "swipe", "540", "720", "540", "220", "500")
     try:
-        device.tap(device.find_label("Issue receipt", control=True))
+        # WebView accessibility nodes may expose the button label as a text
+        # node rather than clickable=true. The exact label remains bounded to
+        # the visible app UI, so tap its center without trusting that flag.
+        device.tap(device.find_label("Issue receipt"))
     except RuntimeError:
         labels = []
         for node in device.ui():
