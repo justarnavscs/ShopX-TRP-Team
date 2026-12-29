@@ -216,7 +216,10 @@ def run_team(device, activity, ready):
     # real native WebView viewport in bounded steps until the submit control is
     # visible; this avoids assuming one device-specific viewport height.
     try:
-        for attempt in range(3):
+        # Give the WebView an explicit focus before scrolling; this is still
+        # bounded to the visible synthetic checkout surface.
+        device.tap(device.find_label("Current sale"))
+        for attempt in range(5):
             try:
                 # WebView accessibility nodes may expose the button label as a
                 # text node rather than clickable=true. The exact label remains
@@ -225,9 +228,10 @@ def run_team(device, activity, ready):
                 device.tap(device.find_label("Issue receipt", seconds=8))
                 break
             except RuntimeError:
-                if attempt == 2:
+                if attempt == 4:
                     raise
                 device.shell("input", "swipe", "540", "720", "540", "220", "500")
+                device.shell("input", "keyevent", "93")  # PAGE_DOWN
     except RuntimeError:
         labels = []
         for node in device.ui():
