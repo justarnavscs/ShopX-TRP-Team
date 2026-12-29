@@ -1,0 +1,150 @@
+name: Qualify signed native release
+on:
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: 'Owner-approved Windows candidate and previous draft asset JSON'
+        required: true
+        type: string
+      android:
+        description: 'Owner-approved Android candidate and previous draft asset JSON'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: qualify-native-release
+  cancel-in-progress: false
+jobs:
+  production-windows-x64:
+    if: github.ref == 'refs/heads/main' && github.actor == 'justarnavscs'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+          architecture: x64
+      - name: Acquire exact draft assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          node scripts/release/native-draft-assets.mjs windows (Join-Path $env:RUNNER_TEMP 'shopx-native-assets')
+          if ($LASTEXITCODE -ne 0) { throw 'Draft acquisition failed' }
+      - name: Validate Windows Authenticode, timestamp and owner fingerprint
+        shell: pwsh
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $spec = ConvertFrom-Json $env:SHOPX_NATIVE_INPUT
+          $root = Join-Path $env:RUNNER_TEMP 'shopx-native-assets'
+          $signTool = Get-ChildItem -Path "${env:ProgramFiles(x86)}/Windows Kits/10/bin" -Recurse -Filter signtool.exe | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$signTool) { throw 'Windows SDK SignTool unavailable' }
+          foreach ($kind in @('candidate','previous')) {
+            $file = Join-Path $root "$kind.exe"
+            $record = $spec.$kind
+            if (('sha256:'+(Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()) -ne $record.digest) { throw 'Installer changed' }
+            $sig = Get-AuthenticodeSignature -FilePath $file
+            if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or !$sig.SignerCertificate) { throw 'Trusted timestamped Authenticode required' }
+            if ($sig.SignerCertificate.Subject -match '(?i)disposable|shopx qa|debug|test certificate') { throw 'QA certificate rejected' }
+            $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sig.SignerCertificate.RawData)).ToLowerInvariant()
+            if ($fingerprint -ne $spec.signer_sha256) { throw 'Wrong signer certificate' }
+            & $signTool.FullName verify /pa /all /tw $file
+            if ($LASTEXITCODE -ne 0) { throw 'Windows trust / timestamp validation failed' }
+          }
+      - name: Install exact candidate in disposable profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $team = $env:GITHUB_REPOSITORY.EndsWith('-Team')
+          $folder = if ($team) { 'ShopX TRP Team Host' } else { 'ShopX TRP Solo' }
+          $app = Join-Path $env:LOCALAPPDATA "Programs/$folder"
+          if (Test-Path $app) { throw 'Fresh disposable runner required' }
+          $file = Join-Path $env:RUNNER_TEMP 'shopx-native-assets/candidate.exe'
+          $p = Start-Process -FilePath $file -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Installer failed' }
+          if ((Get-Content "$app/build-info.txt")[0] -ne "source=$env:GITHUB_SHA") { throw 'Wrong installed source commit' }
+          "SHOPX_INSTALL_ROOT=$app" >> $env:GITHUB_ENV
+      - name: Installed synthetic checkout restart and encrypted recovery
+        shell: pwsh
+        env:
+          SHOPX_DISPOSABLE_WINDOWS_RUNNER: '1'
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($env:GITHUB_REPOSITORY.EndsWith('-Team')) {
+            node scripts/release/test-installed-windows-team.mjs $env:SHOPX_INSTALL_ROOT $version
+          } else {
+            npm ci --ignore-scripts
+            if ($LASTEXITCODE -ne 0) { throw 'Dependency install failed' }
+            node scripts/release/test-installed-windows-solo.mjs (Join-Path $env:SHOPX_INSTALL_ROOT 'ShopX-TRP-Solo.exe') $version
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Installed synthetic test failed' }
+          $spec = ConvertFrom-Json $env:SHOPX_NATIVE_INPUT
+          foreach ($kind in @('candidate','previous')) {
+            $file = Join-Path $env:RUNNER_TEMP "shopx-native-assets/$kind.exe"
+            if (('sha256:'+(Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()) -ne $spec.$kind.digest) { throw 'Installer bytes changed during test' }
+          }
+      - name: Emit signed native qualification proof
+        shell: pwsh
+        run: |
+          throw 'BLOCKED: actual cross-version predecessor-to-final installed accounting and recovery upgrade adapter is not implemented. No proof emitted.'
+      - name: Remove private signed inputs
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'shopx-native-assets') -Recurse -Force -ErrorAction SilentlyContinue
+  production-android:
+    if: github.ref == 'refs/heads/main' && github.actor == 'justarnavscs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Acquire exact draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHOPX_NATIVE_INPUT: ${{ inputs.android }}
+        run: node scripts/release/native-draft-assets.mjs android "$RUNNER_TEMP/shopx-native-assets"
+      - name: Verify production APK, pinned signer and increasing version
+        shell: bash
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.android }}
+        run: |
+          set -euo pipefail
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          export SHOPX_RELEASE_EDITION=solo
+          [[ "$GITHUB_REPOSITORY" != *-Team ]] || export SHOPX_RELEASE_EDITION=team
+          package=$(node -e 'console.log(JSON.parse(process.env.SHOPX_NATIVE_INPUT).package_id)')
+          signer=$(node -e 'console.log(JSON.parse(process.env.SHOPX_NATIVE_INPUT).signer_sha256)')
+          dir="$RUNNER_TEMP/shopx-native-assets"
+          for file in "$dir/candidate.apk" "$dir/previous.apk"; do
+            cert=$("$ANDROID_BUILD_TOOLS/apksigner" verify --print-certs "$file")
+            if grep -Eqi 'Signer #1 certificate DN:.*(Disposable|ShopX QA|Android Debug|test certificate)' <<<"$cert"; then echo 'QA certificate rejected'; exit 1; fi
+          done
+          bash scripts/release/android/verify-release-apk.sh "$package" "$signer" "$dir/candidate.apk" "$dir/previous.apk"
+      - name: Emit signed native qualification proof
+        shell: bash
+        run: |
+          echo 'BLOCKED: exact installed signed predecessor upgrade, checkout restart and encrypted restore adapter is not yet verified. No proof emitted.'
+          exit 1
+      - name: Remove private signed inputs
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/shopx-native-assets"
