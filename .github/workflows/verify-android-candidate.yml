@@ -54,11 +54,24 @@ jobs:
           set -euo pipefail
           test -e /dev/kvm
           sudo chown "$USER" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          emulator -version
+          emulator -accel-check
+          adb start-server
           echo no | avdmanager create avd --name shopx-ci --package 'system-images;android-33;google_apis;x86_64' --device 'pixel_2'
-          nohup emulator -avd shopx-ci -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -gpu swiftshader_indirect -writable-system > "$SHOPX_ANDROID_BOX/emulator.log" 2>&1 &
-          timeout 180 adb -s emulator-5554 wait-for-device
-          timeout 180 bash -c 'until [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
-          adb -s emulator-5554 shell input keyevent 82
+          nohup emulator -avd shopx-ci -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -gpu swiftshader -no-metrics -memory 2048 -cores 2 -writable-system </dev/null > "$SHOPX_ANDROID_BOX/emulator.log" 2>&1 &
+          pid=$!
+          for attempt in $(seq 1 180); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo 'Emulator exited before boot'; tail -100 "$SHOPX_ANDROID_BOX/emulator.log"; exit 1
+            fi
+            if [ "$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" = 1 ]; then
+              adb -s emulator-5554 shell input keyevent 82
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Emulator did not finish booting'; tail -100 "$SHOPX_ANDROID_BOX/emulator.log"; exit 1
       - name: Install fixture trust on the disposable emulator OS only
         shell: bash
         run: |
