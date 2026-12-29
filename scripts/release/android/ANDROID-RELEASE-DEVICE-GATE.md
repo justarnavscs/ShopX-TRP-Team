@@ -1,31 +1,37 @@
-# ShopX Solo: production APK release gate
+# ShopX Team: production Android client release gate
+
+Team is a shared-company **HTTPS client**, not the offline Solo app. Accounting, stock, authorization and durable transactions belong to the owner-managed Team host. Use a clean synthetic host and a disposable emulator/device profile for every qualification. Do not test on or alter a customer's database.
 
 ## Identity and signing
 
-Choose a stable **production** application ID before signing the first public APK. The existing `me.arnite.shopx.solo.preview` build is a separate app. Let a stable owner-controlled signing key sign production APKs privately; use only its public certificate SHA-256 in a verification job. Upgrade the same package with the same signer and higher version code. A separate production package does not inherit local preview data; do not uninstall or clear the preview. If anybody entered real records in preview, first verify an encrypted export on its same-key preview update and restore it into the production package as a separate company.
+Choose and record a stable, approved production Team application ID before the first public APK. Existing `in.arnx.shopxteam.preview` installations are separate. A production signing key must remain under owner control; publish only its certificate SHA-256 for verification. Updates must retain the approved ID and signing key and increment versionCode. Do not uninstall or clear a user's existing app to force an upgrade; Team records stay on the host, but locally saved server/session preferences may need a documented migration. Do not imply that a QA signer or preview package is release approved.
 
-GitHub may host a self-distributed, owner-signed APK once intended-device testing passes. Google Play adds enrollment, version-specific target API rules, and app bundle/signing setup; its upload certificate need not match installed signing certificate.
+Run the read-only static APK gate with the official SDK build tools:
 
-## Static CI (read-only, no publishing or private keys)
+```sh
+SHOPX_RELEASE_EDITION=team ANDROID_BUILD_TOOLS=/path/to/sdk/build-tools/35.0.0 \
+  bash scripts/release/android/verify-release-apk.sh <approved-production-id> <owner-public-certificate-sha256> <candidate.apk> [<previous-production.apk>]
+```
 
-Run `verify-release-apk.sh <package-id> <owner-public-cert-sha256> <candidate.apk> [<previous.apk>]` with the official SDK's build tools. Supply `RELEASE_CHANNEL=play` for the Play target-SDK check. Do not schedule a publish job from a static gate alone. Validate the source commit, reproducible bundle and APK checksum separately. Keep unsigned inputs, build records, and test captures private.
+Replace the example arguments with the approved public identifiers and file paths. The private key and password are not gate inputs. For first production release there is no prior production APK: explicitly record that fact; demonstrate same-signer upgrade on disposable QA data before release, then test the exact production-signed artifact. If a prior production artifact exists, use it for the actual upgrade test. Supply `RELEASE_CHANNEL=play` only for a Google Play release. Exact APK SHA-256, source commit, signature, version, package, manifest and native runtime evidence must all agree. A static pass is not a device pass. Do not publish from this check.
 
-## Android runtime and device sign-off (mandatory)
+## Native runtime and device sign-off (mandatory, not yet cleared)
 
-Test the exact APK and record its SHA-256. Use one physical Android device plus a disposable Android emulator on a supported runner; cover an older supported Android/WebView and a recent one. Have the owner independently verify real Google Drive picker behavior on a phone. Use synthetic sample records only. Test different Android system locales and portrait/landscape.
+Test a current Android/WebView and the oldest supported OS/WebView combination; include at least one physical device. Record APK digest, host build SHA, OS/WebView, network mode, test identity and pass/fail evidence using synthetic records only.
 
-1. Fresh install and first start with no network. Use Settings and an offline sale with sample inventory; verify receipt totals, WASM startup, rotating/relaunching the activity, and persistence after process death. Installed app data is separate from the user's browser.
-2. On separate disposable device state, install the *previous production artifact* and create a distinctive sample transaction. Install the candidate in-place with `adb install -r`, without uninstalling, clearing data, forcing a downgrade, or allowing a test-only APK. Validate data/status after app restart; independently test preview-to-production export/import when changing application ID.
-3. Save an encrypted backup to Downloads through the system picker; confirm literal app data and passphrase are absent from the saved JSON. Reopen it, cancel both pickers, test a provider error and wrong/malformed/oversize files. Verify wrong passphrase and ciphertext alteration do not import records; with the correct passphrase review and restore into a separate company, leaving the original unchanged. Verify after restart. Confirm the file size limit is acceptable and represented accurately.
-4. On a physical phone with Google Drive configured, confirm it appears in Android's document picker. Save the encrypted file then independently check it has synchronized in Drive before claiming it was uploaded. Select it through the system picker and restore. No app Google credentials or embedded OAuth; explain that provider availability and synchronization are Android/Drive responsibilities.
-5. Implement native print and test actual A4/A5 and supported receipt roll printers/PDF, not just web `window.print()`. Verify camera permission only after request, management of product image picking if advertised, and manual barcode fallback with camera denied. Until implemented, hide/deactivate those actions in native mode and document that limitation.
-6. Confirm no debug certificate or placeholder label, no unintended OS permissions or outbound connections, no bypass for file access, and no production data in logs. Re-run the signed artifact identity gate after the last packaging change.
+1. Fresh install. Enter the correct synthetic Team HTTPS host; verify sign-in and explicit errors for reachable HTTP, an untrusted certificate, incorrect hostname, unreachable endpoint and wrong credentials. Use a trusted fixture CA only in an isolated emulator; never disable TLS validation or add unsafe trust to production devices.
+2. Sign in as an invited cashier. Create/seed sample inventory on the host, issue a receipt from Android once, verify total and stock on a separate owner session, and check repeat requests or interruption cannot double-charge or duplicate the sale. Force-stop/relaunch, sign in again if needed, and verify the exact durable receipt and stock on the host.
+3. Interrupt the network before and after submission. Offline or failed requests must not display success for an uncommitted sale. Reconnect and verify authoritative receipt status before repeating any request. Test stale sessions, role revocation, and a second independent synthetic host; reject cross-host access and do not mix company records.
+4. Upgrade the installed app with the same signing identity (higher version code) while keeping its app data. Verify saved host configuration or documented reauthentication, and that host records remain intact. Test preview-to-production migration explicitly when application ID changes; do not pretend a different package inherits local settings.
+5. Recovery is host-owned. From a permitted synthetic owner session, export an encrypted populated backup, verify its contents are confidential, restore into a clean independent host and reconnect the client. Check exact financial/inventory records before and after; wrong key, altered or inconsistent backup, interrupted transfer, unauthorized staff, and overwrite refusal must preserve existing data. Do not claim Solo's local Android Storage Access Framework or automatic Drive synchronization for Team unless a separately tested Team feature actually supports it. If Google Drive is offered, verify the encrypted file's real provider round-trip and restoration; a manual upload or simulated picker is not unattended syncing.
+6. Verify responsive navigation, accessible receipt controls, keyboard/touch use and rotation. Print or PDF only on supported native paths; test real supported receipts/print output and explicitly document unavailable functionality. No fake success, hidden test controls, debug package, unexpected permissions or customer data in logs. Re-run the exact signed APK gate after final packaging.
 
 ## Primary references
 
-- Android signing and upgrades: <https://developer.android.com/studio/publish/app-signing>
-- Android package versioning: <https://developer.android.com/studio/publish/versioning>
-- Android hardware tests and ADB: <https://developer.android.com/studio/run/device> and <https://developer.android.com/tools/adb>
-- Android Storage Access Framework: <https://developer.android.com/training/data-storage/shared/documents-files>
+- Android signing: <https://developer.android.com/studio/publish/app-signing>
+- Android versioning: <https://developer.android.com/studio/publish/versioning>
+- Device testing and ADB: <https://developer.android.com/studio/run/device> and <https://developer.android.com/tools/adb>
+- Network security configuration: <https://developer.android.com/privacy-and-security/security-config>
 - Native WebView print: <https://developer.android.com/training/printing/html-docs>
-- Play target API policy: <https://support.google.com/googleplay/android-developer/answer/11926878>
+
+Release remains blocked until all applicable independent gates, including actual installed signed bytes and clean-host recovery, have passed.
