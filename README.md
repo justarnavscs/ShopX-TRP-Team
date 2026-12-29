@@ -71,6 +71,8 @@ cp rust-core/target/wasm32-unknown-unknown/release/shopx_money.wasm dist/shopx-m
 
 In **Settings → Encrypted backup**, set a separate passphrase and download a data-only JSON file. Team encrypts it in the owner’s browser with AES-256-GCM, a fresh salt and IV, and PBKDF2-SHA-256. The passphrase is never sent to the Team server or Google. Keep it separate from the file; there is no recovery if it is lost.
 
+On supported secure desktop browsers, the owner can also create verified full-snapshot versions in a selected private folder while the tab stays open. [Encrypted folder backup and recovery guide](docs/Encrypted-Folder-Backups.md). This is not background or incremental synchronization.
+
 Keep the file in protected local storage or choose **Google Drive option** for instructions to manually upload the encrypted file. To recover, download it and open **Settings → Import backup** on a separate, empty Team installation. Unlock it in the browser, check the company and record counts, then confirm. No Google account, automatic upload, or live sync is built into Team. The running SQLite database is not encrypted by this export. Use an encrypted host volume and see the [server backup guide](docs/Team-Setup.md#5-protect-the-server-and-recover).
 
 ## Scope
