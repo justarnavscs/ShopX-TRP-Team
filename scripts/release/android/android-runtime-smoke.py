@@ -182,7 +182,14 @@ def run_team(device, activity, ready):
     device.fill_empty(device.editors(1)[0], data["origin"])
     device.tap(device.find_label("Connect securely", control=True))
     device.find_label("Sign in to ShopX")
-    first, _ = device.editors(2, seconds=60)
+    try:
+        first, _ = device.editors(2, seconds=60)
+    except RuntimeError:
+        # Some WebView builds expose the heading before the lower password
+        # field enters the accessibility viewport. Scroll once and retry the
+        # same bounded query; do not guess coordinates or bypass the UI.
+        device.shell("input", "swipe", "540", "720", "540", "260", "400")
+        first, _ = device.editors(2, seconds=30)
     device.fill_empty(first, data["email"])
     # Refetch both fields: the native keyboard may reposition the second field.
     device.fill_empty(device.editors(2, seconds=60)[1], data["staffPassword"])
