@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 import ssl
+import socket
+import tempfile
 import stat
 import subprocess
 import time
@@ -176,6 +178,77 @@ def owner_state(data, url):
         conn.close()
 
 
+def run_team_boundaries(device, activity, ready):
+    """Fail closed at the native connection entry point, before typing credentials."""
+    trusted, trusted_url = load_fixture(ready)
+    repo = Path(__file__).resolve().parents[3]
+
+    def reject(address, expected):
+        device.shell("am", "force-stop", device.package)
+        device.launch(activity)
+        device.find_label("Team server address")
+        field = device.editors(1)[0]
+        require(not field.get("text") or field.get("text") == "https://shop.example.com:8787",
+                "Rejected host was unexpectedly remembered.")
+        device.fill_empty(field, address)
+        device.tap(device.find_label("Connect securely", control=True))
+        device.find_label(expected, seconds=40)
+        nodes = device.ui()
+        require(not any(n.get("text") == "Sign in to ShopX" or n.get("text") == "Point of sale"
+                        for n in nodes), "Rejected host reached the sign-in/workspace.")
+        device.shell("am", "force-stop", device.package)
+        device.launch(activity)
+        field = device.editors(1)[0]
+        require(not field.get("text") or field.get("text") == "https://shop.example.com:8787",
+                "Rejected host was persisted across relaunch.")
+
+    # A cleartext address is rejected before any network request.
+    reject(trusted["origin"].replace("https:", "http:", 1),
+           "Enter an HTTPS server address, without a sign-in path, username, or password.")
+    # Hold a local port reserved but not listening; no external service is contacted.
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        reject(f"https://10.0.2.2:{closed.getsockname()[1]}",
+               "Could not reach the Team host. Check that it is running and your phone can reach its network.")
+    print("PASS Team native connection: cleartext and inaccessible local host rejected without saving address.")
+
+    # A second real Team host has a distinct synthetic CA, deliberately NOT installed
+    # on Android. Its authenticated fixture is checked on the host with normal TLS.
+    with tempfile.TemporaryDirectory(prefix="shopx-untrusted-") as temp:
+        tls = Path(temp) / "tls"
+        marker = Path(temp) / "ready.json"
+        subprocess.run(["bash", str(repo / "scripts/release/android/create-team-fixture-tls.sh"), str(tls)],
+                       check=True, capture_output=True, timeout=30)
+        require(byte_digest(tls / "fixture-root.pem") != byte_digest(Path(trusted["caPath"])),
+                "Negative fixture must have a different certificate authority.")
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        proc = subprocess.Popen(["node", str(repo / "scripts/release/android/team-fixture.mjs"),
+                                 str(repo), str(tls), str(port), str(marker)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 30
+            while not marker.is_file() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.2)
+            negative, negative_url = load_fixture(marker)
+            before = owner_state(negative, negative_url)
+            require(not before["invoices"], "Negative fixture must be initialized with no receipts.")
+            reject(negative["origin"],
+                   "Android could not verify this server’s HTTPS certificate. Ask the owner to fix the secure connection.")
+            require(owner_state(negative, negative_url) == before,
+                    "Rejected certificate changed the isolated second company.")
+            print("PASS Team native connection: initialized HTTPS host with untrusted CA rejected, no sign-in or saved host.")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+    device.shell("am", "force-stop", device.package)
+
+
 def run_team(device, activity, ready):
     data, url = load_fixture(ready)
     before = owner_state(data, url)
@@ -184,6 +257,8 @@ def run_team(device, activity, ready):
     device.launch(activity)
     device.find_label("Team server address")
     device.fill_empty(device.editors(1)[0], data["origin"])
+    require(device.editors(1)[0].get("text") == data["origin"],
+            "Trusted synthetic server address was not entered exactly.")
     device.tap(device.find_label("Connect securely", control=True))
     device.find_label("Sign in to ShopX")
     try:
@@ -296,6 +371,14 @@ def main():
         installed = device.adb("install", "--no-streaming", str(args.apk), timeout=90)
         require(installed.splitlines()[-1] == "Success", "Fresh installation failed.")
         if args.edition == "team":
+            run_team_boundaries(device, activity, args.team_ready)
+            # Independent positive trial with clean app state. Only this just-installed
+            # synthetic QA package on the preflight-checked disposable AVD is removed.
+            require(device.adb("uninstall", device.package, timeout=60).splitlines()[-1] == "Success",
+                    "Could not remove the disposable negative-test package.")
+            device.preflight()
+            require(device.adb("install", "--no-streaming", str(args.apk), timeout=90).splitlines()[-1] == "Success",
+                    "Fresh positive-test APK installation failed.")
             run_team(device, activity, args.team_ready)
         else:
             run_solo(device, activity)
