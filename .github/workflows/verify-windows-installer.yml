@@ -9,6 +9,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 25
     steps:
+      - name: Preserve committed asset bytes on Windows
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false

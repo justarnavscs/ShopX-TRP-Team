@@ -16,15 +16,22 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.24.0'
+      - name: Provision official Android SDK tooling
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 emulator system-images;android-33;google_apis;x86_64'
       - name: Prepare SDK and isolated QA signing material
         shell: bash
         run: |
           set -euo pipefail
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 required}"
           export PATH="$JAVA_HOME/bin:$PATH"
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-33;google_apis;x86_64'
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
+          command -v sdkmanager
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           box="$RUNNER_TEMP/shopx-android"
           mkdir -m 700 "$box"
           echo "SHOPX_ANDROID_BOX=$box" >> "$GITHUB_ENV"
