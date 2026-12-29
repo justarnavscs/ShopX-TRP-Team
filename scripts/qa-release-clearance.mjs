@@ -21,6 +21,46 @@ function showReceiptHash(raw, emit=console.log) {
 const gateIssue = repo => repo.endsWith('-Team') ? 4 : 8;
 const expectedJobs = repo => repo.endsWith('-Team') ? ['team-host (windows-latest)','team-host (macos-latest)','team-host (ubuntu-latest)','verify'] : ['verify','browser (chromium)','browser (webkit)','browser (firefox)'];
 
+
+const nativeKinds = {
+  windows: {suffix:'.exe',job:'production-windows-x64',checks:['authenticode-trusted','timestamp-valid','installed-runtime','checkout-restart','encrypted-restore','upgrade']},
+  android: {suffix:'.apk',job:'production-android',checks:['apksigner-verified','production-package','production-key-pinned','installed-runtime','checkout-restart','encrypted-restore','upgrade']}
+};
+const nativePath='.github/workflows/qualify-native-release.yml';
+const nativeStep='Emit signed native qualification proof';
+const fp=x=>typeof x==='string' && /^[a-f0-9]{64}$/.test(x);
+export function validateNativeReceipt(r) {
+  must(Array.isArray(r.native_qualification) && r.native_qualification.length===2,'Missing native production qualification');
+  for(const [platform,kind] of Object.entries(nativeKinds)) {
+    const matches=r.native_qualification.filter(n=>n.platform===platform);
+    const assets=r.assets.filter(a=>a.name.endsWith(kind.suffix));
+    must(matches.length===1 && assets.length===1,'Exactly one qualified '+platform+' installer required');
+    const n=matches[0],a=assets[0];
+    must(id(n.run_id) && id(n.job_id) && n.asset===a.name && n.digest===a.digest && fp(n.signer_sha256),'Invalid '+platform+' native receipt binding');
+  }
+}
+export function validateNativeRemote(r, repo, n, run, jobs, log) {
+  const kind=nativeKinds[n.platform];
+  must(kind && run.id===n.run_id && run.head_sha===r.candidate_sha && run.head_branch==='main' && run.event==='workflow_dispatch' && run.status==='completed' && run.conclusion==='success' && run.path===nativePath && run.repository?.full_name===repo,'Wrong native production workflow');
+  must(jobs.total_count===jobs.jobs?.length && jobs.jobs.every(j=>j.status==='completed'&&j.conclusion==='success'),'Incomplete or failing native workflow jobs');
+  const matching=jobs.jobs.filter(j=>j.name===kind.job && j.id===n.job_id && j.head_sha===r.candidate_sha && j.run_id===n.run_id);
+  must(matching.length===1 && matching[0].steps?.filter(s=>s.name===nativeStep && s.status==='completed' && s.conclusion==='success').length===1,'Missing successful native production proof step');
+  // Only a bare, timestamped output line counts, not echoed shell commands.
+  const lines=String(log).split(/\r?\n/).filter(l=>/^\S+Z SHOPX_NATIVE_RELEASE_PROOF /.test(l));
+  must(lines.length===1,'Missing or duplicate native production proof');
+  const proof=JSON.parse(lines[0].replace(/^\S+Z SHOPX_NATIVE_RELEASE_PROOF /,''));
+  must(proof.schema===1 && proof.repository===repo && proof.platform===n.platform && proof.candidate_sha===r.candidate_sha && proof.run_id===n.run_id && proof.job_id===n.job_id && proof.asset===n.asset && proof.digest===n.digest && proof.signer_sha256===n.signer_sha256 && proof.signing==='production' && proof.qa_key===false,'Native proof does not bind signed release bytes');
+  must(Array.isArray(proof.checks) && proof.checks.length===kind.checks.length && kind.checks.every(c=>proof.checks.filter(s=>s===c).length===1),'Incomplete native production checks');
+}
+function nativeRemote(r,repo) {
+  for(const n of r.native_qualification) {
+    const run=api(repo,'actions/runs/'+n.run_id);
+    const jobs=api(repo,'actions/runs/'+n.run_id+'/jobs?per_page=100&filter=latest');
+    const log=execFileSync('gh',['api','--method','GET','repos/'+repo+'/actions/jobs/'+n.job_id+'/logs'],{encoding:'utf8',maxBuffer:32*1024*1024,timeout:60000});
+    validateNativeRemote(r,repo,n,run,jobs,log);
+  }
+}
+
 export function validateReceipt(r, repo) {
   must(['justarnavscs/ShopX-TRP','justarnavscs/ShopX-TRP-Team'].includes(repo),'Unexpected repository');
   must(r?.schema === 1 && r.repository === repo && r.release_date === '2027-01-19' && r.status === 'approved','Receipt not approved for target');
@@ -43,6 +83,7 @@ export function validateReceipt(r, repo) {
   }
   for (const s of suffixes) must(r.assets.some(a=>a.name.endsWith(s)),'Missing required installer '+s);
   must(names.has('SHA256SUMS.txt'),'Missing checksum file');
+  validateNativeReceipt(r);
 }
 
 export function validateRemote(r, repo, receiptHash, release, assets, tag, ancestry, run, jobs, comment) {
@@ -101,6 +142,21 @@ function api(repo,path) {
 async function selfTest() {
   const repo='justarnavscs/ShopX-TRP', candidate='a'.repeat(40), digest='sha256:'+'b'.repeat(64);
   const r={schema:1,repository:repo,release_date:'2027-01-19',status:'approved',candidate_sha:candidate,other_edition_sha:'c'.repeat(40),tag:'v1.0.0',release_id:12,verify_run_id:34,approval_comment_id:56,evidence:categories.map(category=>({category,status:'pass',reference:'https://github.com/justarnavscs/ShopX-TRP/actions/runs/1'})),assets:[...suffixes.map(s=>({name:'ShopX-Solo-v1.0.0'+s,size:10,digest})),{name:'SHA256SUMS.txt',size:10,digest}]};
+  r.native_qualification=Object.entries(nativeKinds).map(([platform,kind],i)=>({platform,run_id:100+i,job_id:200+i,asset:r.assets.find(a=>a.name.endsWith(kind.suffix)).name,digest,signer_sha256:'d'.repeat(64)}));
+  for(const n of r.native_qualification) {
+    const run={id:n.run_id,head_sha:candidate,head_branch:'main',event:'workflow_dispatch',status:'completed',conclusion:'success',path:nativePath,repository:{full_name:repo}};
+    const jobs={total_count:1,jobs:[{id:n.job_id,name:nativeKinds[n.platform].job,head_sha:candidate,run_id:n.run_id,status:'completed',conclusion:'success',steps:[{name:nativeStep,status:'completed',conclusion:'success'}]}]};
+    const proof={schema:1,repository:repo,platform:n.platform,candidate_sha:candidate,run_id:n.run_id,job_id:n.job_id,asset:n.asset,digest:n.digest,signer_sha256:n.signer_sha256,signing:'production',qa_key:false,checks:nativeKinds[n.platform].checks};
+    const log=p=>'2027-01-04T01:00:00.000Z SHOPX_NATIVE_RELEASE_PROOF '+JSON.stringify(p);
+    validateNativeRemote(r,repo,n,run,jobs,log(proof));
+    for(const bad of [{...run,head_sha:'e'.repeat(40)},{...run,path:'.github/workflows/verify-android-candidate.yml'},{...run,event:'pull_request'},{...run,conclusion:'failure'}]) assert.throws(()=>validateNativeRemote(r,repo,n,bad,jobs,log(proof)));
+    for(const bad of [{...proof,qa_key:true},{...proof,signing:'qa'},{...proof,digest:'sha256:'+'e'.repeat(64)},{...proof,signer_sha256:'e'.repeat(64)},{...proof,checks:[]}]) assert.throws(()=>validateNativeRemote(r,repo,n,run,jobs,log(bad)));
+    assert.throws(()=>validateNativeRemote(r,repo,n,run,jobs,''));
+    assert.throws(()=>validateNativeRemote(r,repo,n,run,jobs,log(proof)+'\n'+log(proof)));
+    assert.throws(()=>validateNativeRemote(r,repo,n,run,{...jobs,jobs:[{...jobs.jobs[0],steps:[]}]},log(proof)));
+  }
+  assert.throws(()=>validateReceipt({...r,native_qualification:[]},repo));
+  assert.throws(()=>validateReceipt({...r,native_qualification:r.native_qualification.map(n=>({...n,digest:'sha256:'+'e'.repeat(64)}))},repo));
   const release={id:12,tag_name:r.tag,draft:true,prerelease:false,target_commitish:candidate};
   const assets=r.assets.map(a=>({...a,state:'uploaded'}));
   const tag={sha:candidate}, ancestry={status:'ahead',merge_base_commit:{sha:candidate}};
@@ -167,6 +223,7 @@ else {
     ];
     const initial=remote();
     validateRemote(r,repo,receiptHash,...initial);
+    nativeRemote(r,repo);
     const assets=initial[1];
     let manifest;
     for(const a of r.assets) {
@@ -174,6 +231,7 @@ else {
       if(a.name==='SHA256SUMS.txt')manifest=value;
     }
     verifyManifest(manifest,r.assets);
+    nativeRemote(r,repo);
     const final=remote();
     validateRemote(r,repo,receiptHash,...final);
     for(const a of assets) must(final[1].some(x=>x.id===a.id && x.name===a.name),'Asset identity changed during verification');
