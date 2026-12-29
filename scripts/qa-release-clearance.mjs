@@ -23,8 +23,8 @@ const expectedJobs = repo => repo.endsWith('-Team') ? ['team-host (windows-lates
 
 
 const nativeKinds = {
-  windows: {suffix:'.exe',job:'production-windows-x64',checks:['authenticode-trusted','timestamp-valid','installed-runtime','checkout-restart','encrypted-restore','upgrade']},
-  android: {suffix:'.apk',job:'production-android',checks:['apksigner-verified','production-package','production-key-pinned','installed-runtime','checkout-restart','encrypted-restore','upgrade']}
+  windows: {suffix:'.exe',job:'production-windows-x64',checks:['authenticode-trusted','timestamp-valid','installer-digest-stable','installed-runtime','checkout-restart','encrypted-restore','upgrade']},
+  android: {suffix:'.apk',job:'production-android',checks:['apksigner-verified','production-package','production-key-pinned','installer-digest-stable','installed-runtime','checkout-restart','encrypted-restore','upgrade']}
 };
 const nativePath='.github/workflows/qualify-native-release.yml';
 const nativeStep='Emit signed native qualification proof';
