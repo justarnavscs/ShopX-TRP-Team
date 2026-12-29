@@ -150,6 +150,38 @@ try{
   await checked(target,'/api/team/import',{workspace},409);
   assert.deepEqual((await checked(target,'/api/team/backup')).workspace,expected);
   await target.stop();
+  // The upgraded original (not restored target) must continue trading. A second
+  // sale uses a fresh idempotency key; historical invoices and books cannot change.
+  source=await launch();
+  await checked(source,'/api/auth/login',owner);
+  const preSale=(await checked(source,'/api/team/backup')).workspace;
+  assert.deepEqual(preSale,original);
+  const nextSale={...sale,rev:preSale.rev,key:key()};
+  const newReceipt=await checked(source,'/api/commands',nextSale);
+  assert.notEqual(newReceipt.result,receipt.result);
+  const after=(await checked(source,'/api/team/backup')).workspace;
+  assert.equal(after.rev,original.rev+1);
+  assert.equal(after.products[0].stock,1);
+  assert.equal(after.invoices.length,original.invoices.length+1);
+  assert.deepEqual(after.invoices.find(row=>row.id===receipt.result),original.invoices.find(row=>row.id===receipt.result));
+  assert.equal(after.invoices.find(row=>row.id===newReceipt.result).total,2500);
+  assert.equal(after.stockLog.length,original.stockLog.length+1);
+  for(const movement of original.stockLog){
+    assert.ok(after.stockLog.some(row=>JSON.stringify(row)===JSON.stringify(movement) ||
+      JSON.stringify(row)===JSON.stringify({...movement,productId:created.result})),
+      'Historical movement was not preserved with its original product association');
+  }
+  assert.ok(after.stockLog.some(row=>row.productId===created.result && row.ref===newReceipt.result && row.quantity===-1));
+  for(const entry of original.journal)assert.ok(after.journal.some(row=>JSON.stringify(row)===JSON.stringify(entry)),'Historical journal entry changed');
+  valid(structuredClone(after));
+  assert.equal((await checked(source,'/api/commands',nextSale)).result,newReceipt.result);
+  assert.deepEqual((await checked(source,'/api/team/backup')).workspace,after);
+  await source.stop();
+  source=await launch();
+  await checked(source,'/api/auth/login',owner);
+  assert.deepEqual((await checked(source,'/api/team/backup')).workspace,after);
+  await source.stop();
+  console.log('PASS fresh post-upgrade sale, exact old receipt and historical accounting records, one stock decrement and idempotent restart.');
   console.log('Installed Team host: bundled Node, isolated synthetic setup, idempotent ₹25 checkout, exact durable recovery, invalid/overwrite refusal PASS.');
 }finally{
   for(const child of children){
