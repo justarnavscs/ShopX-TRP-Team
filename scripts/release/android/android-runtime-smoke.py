@@ -189,6 +189,9 @@ def run_team(device, activity, ready):
     device.tap(device.find_label("Sign in to ShopX", control=True))
     device.find_label("Point of sale")
     device.tap(device.find_label(data["productName"], contains=True))
+    # On a portrait AVD the catalogue and checkout stack vertically. Scroll the
+    # real native WebView viewport to expose the checkout submit control.
+    device.shell("input", "swipe", "540", "720", "540", "220", "500")
     device.tap(device.find_label("Issue receipt", control=True))
     device.find_label("Receipt SX-00001")
     after = owner_state(data, url)
