@@ -192,7 +192,16 @@ def run_team(device, activity, ready):
     # On a portrait AVD the catalogue and checkout stack vertically. Scroll the
     # real native WebView viewport to expose the checkout submit control.
     device.shell("input", "swipe", "540", "720", "540", "220", "500")
-    device.tap(device.find_label("Issue receipt", control=True))
+    try:
+        device.tap(device.find_label("Issue receipt", control=True))
+    except RuntimeError:
+        labels = []
+        for node in device.ui():
+            value = node.get("text", "") or node.get("content-desc", "")
+            if value and value not in labels:
+                labels.append(value)
+        print("Team Android UI labels at checkout failure: " + " | ".join(labels[:80]))
+        raise
     device.find_label("Receipt SX-00001")
     after = owner_state(data, url)
     require(len(after["invoices"]) == 1 and after["invoices"][0]["total"] == data["totalPaise"],
