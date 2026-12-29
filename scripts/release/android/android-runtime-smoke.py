@@ -108,6 +108,10 @@ class Emulator:
     def fill_empty(self, node, value):
         require(SAFE_INPUT.fullmatch(value), "Fixture value contains characters the ADB input gate does not permit.")
         self.tap(node)
+        # The first keystroke can be lost while Android is attaching the
+        # WebView IME. Give the disposable keyboard a short, bounded settle
+        # period before sending synthetic text.
+        time.sleep(.5)
         self.shell("input", "text", value)
 
     def close(self):
