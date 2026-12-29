@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 import { METHODS, PERMISSIONS, blank, event, id, outstanding, saveProduct, adjustStock,
   createBill, createOrder, receivePayment, voidBill, post, toCents, today, bankRows,
-  billStatus, verify, validateBackup, requireThat, countCash } from './core.mjs';
+  billStatus, verify, prepareRecovery, requireThat, countCash } from './core.mjs';
 
 export const groups = ['products','invoices','orders','journal','stockLog','audit','bank','roles','members'];
 const keys = Object.fromEntries(groups.map(name=>[name,name==='members'?'email':'id']));
@@ -46,7 +46,7 @@ export function publicCheck(s,data) {
 function backup(s,data) {
   requireThat(!s.products.length&&!s.invoices.length&&!s.orders.length&&!s.journal.length&&!s.bank.length,
     'Restore is available only before this store has operational records.');
-  const next=validateBackup(data.workspace);
+  const next=prepareRecovery(data.workspace);
   requireThat(!next.demo&&!next.invoices.some(b=>b.demo),'Use a backup from a live store. Sample records stay in the prototype.');
   const newMembers=[];
   for (const m of s.members) if (next.roles.some(r=>r.id===m.roleId)) newMembers.push(m);

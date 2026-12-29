@@ -1,0 +1,45 @@
+name: Independent release clearance
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qa-release-clearance.yml'
+      - 'scripts/qa-release-clearance.mjs'
+      - 'docs/release-gate-receipt.json'
+  workflow_dispatch:
+  schedule:
+    # Jan 19 IST; GitHub scheduled runs may be delayed.
+    - cron: '17 0-17 19 1 *'
+permissions:
+  contents: read
+  actions: read
+  issues: read
+concurrency:
+  group: qa-release-clearance
+  cancel-in-progress: false
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: node scripts/qa-release-clearance.mjs --self-test
+  clearance:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    needs: self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: node scripts/qa-release-clearance.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
