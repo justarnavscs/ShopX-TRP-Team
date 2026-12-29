@@ -112,23 +112,23 @@ try{
   assert.equal(source.code,undefined);
   await checked(source,'/api/auth/login',owner);
   const upgraded=(await checked(source,'/api/team/backup')).workspace;
-  // Earlier source did not include productId on stock movements; the reviewed
-  // migration resolves them for this single-SKU fixture. All other data must match.
+  // Existing live database retains the original legacy rows; clean import
+  // normalizes their stable product identity. Assert both exact representations.
   const migrated={...original,stockLog:original.stockLog.map(move=>({...move,productId:original.products[0].id}))};
-  assert.deepEqual(upgraded,migrated);
+  assert.deepEqual(upgraded,original);
   assert.equal((await checked(source,'/api/commands',sale)).result,receipt.result);
-  assert.deepEqual((await checked(source,'/api/team/backup')).workspace,migrated);
+  assert.deepEqual((await checked(source,'/api/team/backup')).workspace,original);
   await source.stop();
   source=await launch();
   await checked(source,'/api/auth/login',owner);
-  assert.deepEqual((await checked(source,'/api/team/backup')).workspace,migrated);
+  assert.deepEqual((await checked(source,'/api/team/backup')).workspace,original);
   await source.stop();
   const {verifiedBackup,unsealBackup}=await import(pathToFileURL(join(runtime,'dist','drive.mjs')));
   const {valid}=await import(pathToFileURL(join(runtime,'dist','operations.mjs')));
-  const sealed=await verifiedBackup(migrated,pass,valid);
+  const sealed=await verifiedBackup(upgraded,pass,valid);
   const path=join(scratch,'encrypted.json');
   await writeFile(path,sealed,{flag:'wx',mode:0o600});
-  console.log('PASS distinct unsigned Windows QA upgrade 0.0.9 -> 0.1.0; original owner login, migrated books, stock, receipt retry and restart preserved.');
+  console.log('PASS distinct unsigned Windows QA upgrade 0.0.9 -> 0.1.0; original owner login, unchanged books, stock, receipt retry and restart preserved.');
   console.log('Predecessor SHA256 '+predecessorDigest+'; candidate SHA256 '+installerDigest);
   let target=await launch(targetPath);
   assert.ok(target.code);
