@@ -24,8 +24,10 @@ Earlier versions recorded SKU codes on stock movements without permanent product
 
 Only a signed-in owner can create automatic versions. Files go to the folder on the owner's browser device. Changing login sessions stops the next save. Use a fresh Team host with its own empty data directory for each test and import as its owner. Saved business records exclude staff credentials, sessions and merchant configuration. Reconfigure these independently. Shared Team Drive transfer remains manual.
 
-## Review a Drive copy
+## Manual Google Drive copy (Team)
 
-In a local workspace with Google Drive connected, open backup history and select the copy you want. If the selected file was replaced, moved to Trash, or changed during download, ShopX stops before the import review. Reopen history to choose the current copy or an earlier backup file. Restoring an accepted copy creates a separate local company. Shared Team recovery uses the encrypted file in Settings on an empty Team host.
+Team does not have connected Google Drive backup history or automatic provider transfer. From the owner browser, download a verified encrypted export or select a previously verified encrypted folder snapshot. Upload that encrypted file using Google Drive's own interface; never upload live SQLite, an unencrypted export, or the passphrase. Confirm the intended file has actually appeared in Drive. Keep the previous verified copy outside the application folder.
 
-A Drive upload is considered verified only after its newly created file ID and content revision are checked before and after a bounded media download. A reconnect, account change, version replacement, or incomplete readback stops verification. Keep the earlier verified backup; do not rely on the unverified upload. Drive uploads remain separate immutable-by-ShopX copies, not bidirectional live sync; Google Drive itself can still modify or delete them.
+For a recovery drill, download the file from Drive and review it with its passphrase in **Settings → Import backup** on a separate empty Team installation. Compare expected company, journal, stock values and receipted sales, then verify restart persistence. An uploaded or listed file is not proof of successful restoration. Do not overwrite the working company, rely on unverified uploads, or assume Google Drive retains every version forever. Live Drive transfer and clean-host provider recovery must be separately demonstrated before commercial qualification.
+
+This is the manual Team workflow. Solo's connected Drive history and media readback behavior are not Team features.
