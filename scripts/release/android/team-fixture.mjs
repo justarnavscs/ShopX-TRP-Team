@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 import {once} from 'node:events';
+import {appendFileSync} from 'node:fs';
 import {request} from 'node:https';
 import {randomBytes} from 'node:crypto';
 import {readFile,mkdtemp,writeFile,rm} from 'node:fs/promises';
@@ -7,7 +8,7 @@ import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {pathToFileURL} from 'node:url';
 
-const [repo,certDir,portArg,markerArg]=process.argv.slice(2);
+const [repo,certDir,portArg,markerArg,auditArg]=process.argv.slice(2);
 if(!repo||!certDir||!/^[0-9]{4,5}$/.test(portArg||'')||Number(portArg)<1024||Number(portArg)>65535||!markerArg)
   throw Error('Usage: node team-fixture.mjs <Team Git checkout> <fresh TLS dir> <port> <ready file>');
 const {createTeam}=await import(pathToFileURL(resolve(repo,'team','server.mjs')).href);
@@ -55,6 +56,11 @@ async function stop(){
 for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{void stop();});
 try {
   team=createTeam({origin,directory,tls:{key,cert,minVersion:'TLSv1.2'}});
+  // Optional QA-only audit records whether a cookie was sent, never its value.
+  // Ignore fixture setup requests, and record only until the caller checks it.
+  if(auditArg)team.server.prependListener('request',req=>{
+    if(createdMarker)appendFileSync(auditArg,(req.headers.cookie?'cookie':'none')+'\n',{mode:0o600});
+  });
   team.server.listen(port,'127.0.0.1');
   await once(team.server,'listening');
   const owner=account();
