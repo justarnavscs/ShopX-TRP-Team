@@ -267,7 +267,16 @@ def run_team(device, activity, ready):
     require(device.editors(1)[0].get("text") == data["origin"],
             "Trusted synthetic server address was not entered exactly.")
     device.tap(device.find_label("Connect securely", control=True))
-    device.find_label("Sign in to ShopX")
+    try:
+        device.find_label("Sign in to ShopX", seconds=65)
+    except RuntimeError:
+        # Retry only a still-visible native connection form with the exact
+        # original trusted origin; never alter trust or enter credentials elsewhere.
+        labels = {n.get("text", "") for n in device.ui() if centre(n)}
+        if "Connect securely" not in labels or data["origin"] not in labels:
+            raise
+        device.tap(device.find_label("Connect securely", control=True))
+        device.find_label("Sign in to ShopX", seconds=65)
     try:
         first, _ = device.editors(2, seconds=60)
     except RuntimeError:
