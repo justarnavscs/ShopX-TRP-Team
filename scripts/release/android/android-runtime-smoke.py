@@ -338,6 +338,80 @@ def run_team(device, activity, ready):
     print("PASS Team emulator: exact APK, TLS sign-in, cashier receipt, shared owner stock, restart.")
 
 
+def run_team_host_switch(device, activity, ready):
+    """Use the actual Server control between isolated initialized HTTPS origins."""
+    first, first_url = load_fixture(ready)
+    repo = Path(__file__).resolve().parents[3]
+    before_first = owner_state(first, first_url)
+    require(len(before_first["invoices"]) == 1, "Expected first host's prior synthetic sale.")
+    device.find_label("Point of sale")
+    def enter_host(current, target):
+        device.tap(device.find_label("Server", control=True))
+        device.find_label("Team server address")
+        field = device.editors(1)[0]
+        require(field.get("text") == current, "Server chooser did not display the current host.")
+        device.tap(field)
+        device.shell("input", "keyevent", "123") # MOVE_END
+        device.shell("input", "keyevent", *["67"] * len(current))
+        field = device.editors(1)[0]
+        require(not field.get("text") or field.get("text") == "https://shop.example.com:8787",
+                "Could not clear the old server address.")
+        device.fill_empty(field, target)
+        require(device.editors(1)[0].get("text") == target, "New server address did not match.")
+        device.tap(device.find_label("Connect securely", control=True))
+        device.find_label("Sign in to ShopX", seconds=60)
+        require(not any(n.get("text") in ("Point of sale", "Receipt SX-00001") and centre(n)
+                        for n in device.ui()), "Old workspace visible after switching.")
+    def login(data):
+        device.find_label("Sign in to ShopX")
+        device.fill_empty(device.editors(2, seconds=60)[0], data["email"])
+        device.fill_empty(device.editors(2, seconds=60)[1], data["staffPassword"])
+        device.tap(device.find_label("Sign in to ShopX", control=True))
+        device.find_label("Point of sale", seconds=60)
+    with tempfile.TemporaryDirectory(prefix="shopx-trusted-switch-") as temp:
+        marker, audit = Path(temp) / "ready.json", Path(temp) / "cookie-presence.txt"
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        # The second independently initialized host uses the existing designated
+        # QA CA. Same hostname and distinct port deliberately test cookie scope.
+        proc = subprocess.Popen(["node", str(repo / "scripts/release/android/team-fixture.mjs"),
+                                 str(repo), str(Path(first["caPath"]).parent), str(port),
+                                 str(marker), str(audit)], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 30
+            while not marker.is_file() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.2)
+            second, second_url = load_fixture(marker)
+            require(second["origin"] != first["origin"] and
+                    second["staffPassword"] != first["staffPassword"], "Hosts must differ.")
+            before_second = owner_state(second, second_url)
+            require(not before_second["invoices"], "Second host must not have receipts.")
+            # Remove presence-only observations from the synthetic owner's setup/read.
+            audit.write_text("")
+            enter_host(first["origin"], second["origin"])
+            observations = audit.read_text().splitlines()
+            require(observations and all(x == "none" for x in observations),
+                    "Second host received a cookie before its independent sign-in.")
+            print("PASS Team native switch: second trusted origin received no previous cookie before sign-in.")
+            login(second)
+            require(owner_state(second, second_url) == before_second,
+                    "Connecting to second company changed its books.")
+            enter_host(second["origin"], first["origin"])
+            login(first)
+            require(owner_state(first, first_url) == before_first,
+                    "Switching hosts changed original company records.")
+            print("PASS Team native switch: independent sign-in on second host and return to first, both companies unchanged.")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
 def run_team_revocation(device, activity, ready):
     """Revoke only the already-authenticated synthetic cashier, while APK is open."""
     data, url = load_fixture(ready)
@@ -431,6 +505,7 @@ def main():
                 require(owner_state(data, url) == before, "Shared company changed during client upgrade.")
             print("PASS same-package, same-QA-signer upgrade and visible workspace; no application data deletion.")
         if args.edition == "team":
+            run_team_host_switch(device, activity, args.team_ready)
             run_team_revocation(device, activity, args.team_ready)
     finally:
         device.close()
