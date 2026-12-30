@@ -155,7 +155,7 @@ def load_fixture(ready):
     return data, url
 
 
-def owner_state(data, url):
+def owner_state(data, url, *, revoke=False):
     # TLS still validates against the just-created fixture CA. Host must match Team's configured origin.
     conn = http.client.HTTPSConnection("127.0.0.1", url.port, timeout=8,
                                        context=ssl.create_default_context(cafile=data["caPath"]))
@@ -170,6 +170,13 @@ def owner_state(data, url):
         cookie = header.split(";", 1)[0]
         require(res.status == 200 and cookie.startswith("__Host-shopx=") and
                 "Secure" in header and "HttpOnly" in header, "Owner fixture session failed.")
+        if revoke:
+            conn.request("POST", "/api/team/revoke", json.dumps({"email": data["email"]}),
+                         {"Content-Type": "application/json", "Origin": data["origin"],
+                          "Host": url.netloc, "Cookie": cookie})
+            res = conn.getresponse()
+            require(res.status == 200 and json.loads(res.read()).get("ok") is True,
+                    "Owner revocation of disposable fixture failed.")
         conn.request("GET", "/api/workspace", headers={"Cookie": cookie, "Host": url.netloc})
         res = conn.getresponse()
         require(res.status == 200, "Owner could not read the isolated fixture.")
@@ -331,6 +338,36 @@ def run_team(device, activity, ready):
     print("PASS Team emulator: exact APK, TLS sign-in, cashier receipt, shared owner stock, restart.")
 
 
+def run_team_revocation(device, activity, ready):
+    """Revoke only the already-authenticated synthetic cashier, while APK is open."""
+    data, url = load_fixture(ready)
+    device.find_label("Point of sale")
+    before = owner_state(data, url)
+    require(len(before["invoices"]) == 1, "Expected the prior synthetic sale.")
+    require(owner_state(data, url, revoke=True) == before,
+            "Revoking the fixture cashier changed company records.")
+    # The active, idle native UI should refresh its authenticated workspace
+    # without a restart; do not simulate logout or clear the package.
+    device.find_label("Sign in to ShopX", seconds=75)
+    require(not any(n.get("text") in ("Point of sale", data["productName"], "Receipt SX-00001")
+                    and centre(n) for n in device.ui()),
+            "Revoked cashier still sees the prior workspace.")
+    device.shell("am", "force-stop", device.package)
+    device.launch(activity)
+    device.find_label("Sign in to ShopX")
+    first, _ = device.editors(2, seconds=60)
+    device.fill_empty(first, data["email"])
+    device.fill_empty(device.editors(2, seconds=60)[1], data["staffPassword"])
+    device.tap(device.find_label("Sign in to ShopX", control=True))
+    device.find_label("Email or password is incorrect.", seconds=60)
+    require(not any(n.get("text") in ("Point of sale", data["productName"], "Receipt SX-00001")
+                    and centre(n) for n in device.ui()),
+            "Revoked sign-in revealed company data.")
+    require(owner_state(data, url) == before,
+            "Revoked sign-in changed accounting records.")
+    print("PASS Team native revocation: active cashier session expired in foreground, restart and revoked sign-in denied, owner records unchanged.")
+
+
 def run_solo(device, activity):
     require(device.shell("settings", "get", "global", "airplane_mode_on") == "1",
             "Solo runtime gate requires a fresh AVD in airplane mode.")
@@ -393,6 +430,8 @@ def main():
             if data:
                 require(owner_state(data, url) == before, "Shared company changed during client upgrade.")
             print("PASS same-package, same-QA-signer upgrade and visible workspace; no application data deletion.")
+        if args.edition == "team":
+            run_team_revocation(device, activity, args.team_ready)
     finally:
         device.close()
 
