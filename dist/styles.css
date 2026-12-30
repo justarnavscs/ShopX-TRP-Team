@@ -167,7 +167,7 @@ code { background: #eef3ee; padding: .1em .3em; border-radius: 4px; overflow-wra
 @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } .metric-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } }
 @media (max-width: 680px) {
   .shell { display: block; }
-  .sidebar { position: fixed; top: 0; left: 0; width: min(274px,85vw); transform: translateX(-105%); visibility: hidden; transition: transform .18s, visibility .18s; }
+  .sidebar { position: fixed; top: 0; left: 0; width: min(274px,85vw); transform: translateX(-105%); visibility: hidden; transition: transform .18s; }
   .sidebar.open { transform: none; visibility: visible; }
   .mobile-menu { display: inline-flex !important; }
   .breadcrumb > span { display: none; }
@@ -601,3 +601,9 @@ body:has([data-form="book-voucher"]) dialog { width: min(860px,calc(100vw - 24px
   .paper-payments li { padding:.6mm 0; break-inside:avoid; }
   .paper-foot { border-top:0.5pt solid #8e9a94; padding-top:2mm; font-size:8pt; break-inside:avoid; }
 }
+
+/* Search and wayfinding — uses the existing ShopX glass/solid palette. */
+.command-help { margin: 7px 0 10px; font-size: .875rem; line-height: 1.45; color: var(--muted); }
+.command-list .command-heading { grid-column: 1 / -1; font-size: .875rem; color: var(--muted); font-weight: 700; margin: 10px 0 2px; }
+.command-list :is(a,button) { min-height: 44px; text-align: left; justify-content: flex-start; white-space: normal; }
+.command-list :is(a,button):focus-visible { outline-offset: -2px; }

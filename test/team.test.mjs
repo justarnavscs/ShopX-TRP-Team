@@ -48,6 +48,10 @@ test('only owner setup and invitations grant access; cashiers share live stock b
   const html=await outsider('/');
   assert.equal(html.status,200);
   assert.match(html.body,/content="team"/);
+  assert.equal((html.body.match(/href="\.\/team-glass\.css"/g)||[]).length,1);
+  const glass=await outsider('/team-glass.css');
+  assert.equal(glass.status,200);
+  assert.match(glass.headers.get('content-type'),/text\/css/);
   assert.match(html.headers.get('content-security-policy'),/frame-ancestors 'none'/);
   assert.equal((await outsider('/api/workspace')).status,401);
   assert.equal((await outsider('/api/auth/setup',{email:'fake@example.test',company:'Unauthorized',password:pass,code:'a'.repeat(43)})).status,403);
@@ -497,4 +501,130 @@ test('only the owner can export a data-only Team backup, without credentials or 
   assert.deepEqual(Object.keys(response.body),['workspace']);
   assert.equal(response.body.workspace.store.name,'Fixture Store');
   assert.doesNotMatch(JSON.stringify(response.body),/test-team@bank|owner@example[.]test|backup-staff@example[.]test|scrypt-v2/);
+});
+
+import {verifiedBackup,unsealBackup} from '../dist/drive.mjs';
+import {valid} from '../dist/operations.mjs';
+test('encrypted recovery into a fresh Team database preserves sales and stock across restart',async t=>{
+  const source=await fixture(t),target=await fixture(t);
+  await source.setup();
+  await target.setup();
+  const command=(type,payload,rev)=>source.owner('/api/commands',{type,payload,rev,key:key()});
+  const item=await command('product',{sku:'TEA',name:'Tea',barcode:'4520',price:'100',tax:'5',reorder:'1',stock:'5',cost:'50'},0);
+  assert.equal(item.status,200);
+  const sale=await command('sale',{cart:[{id:item.body.result,quantity:2}],method:'Cash',customer:'Fixture'},1);
+  assert.equal(sale.status,200);
+  const original=(await source.owner('/api/team/backup')).body.workspace;
+  const sealed=await verifiedBackup(original,pass,valid);
+  const workspace=await unsealBackup(sealed,pass);
+  const restore=w=>target.owner('/api/team/import',{workspace:w});
+  assert.equal((await restore({...workspace,journal:null})).status,422);
+  const before=(await target.owner('/api/workspace')).body.workspace;
+  for(const change of [
+    s=>s.journal=[],
+    s=>s.products[0].stock++,
+    s=>s.journal.find(j=>j.type==='Sale').lines[1][0]='Other income',
+    s=>s.invoices[0].payments[0].amount--,
+    s=>s.stockLog.shift()
+  ]){
+    const bad=structuredClone(workspace);
+    change(bad);
+    assert.equal((await restore(bad)).status,422);
+    assert.deepEqual((await target.owner('/api/workspace')).body.workspace,before);
+  }
+  await target.restart();
+  assert.deepEqual((await target.owner('/api/workspace')).body.workspace,before);
+  const alternate=structuredClone(workspace);
+  alternate.store.name='Competing synthetic snapshot';
+  const candidates=[workspace,alternate];
+  const outcomes=await Promise.all(candidates.map(restore));
+  assert.deepEqual(outcomes.map(result=>result.status).sort(),[200,409]);
+  const winner=candidates[outcomes.findIndex(result=>result.status===200)];
+  await target.restart();
+  assert.equal((await restore(workspace)).status,409);
+  const recovered=(await target.owner('/api/team/backup')).body.workspace;
+  assert.equal(recovered.products[0].stock,3);
+  assert.equal(recovered.invoices[0].total,21000);
+  assert.ok(recovered.journal.length);
+  assert.deepEqual(recovered,{...winner,rev:1});
+});
+
+import {readFile} from 'node:fs/promises';
+test('previous main encrypted catalog rename restores on clean SQLite host after ambiguous import refused',async t=>{
+  const target=await fixture(t);
+  await target.setup();
+  const raw=await readFile(new URL('./fixtures/legacy-rename.json',import.meta.url),'utf8');
+  const original=await unsealBackup(raw,'synthetic legacy fixture');
+  const load=async()=> (await target.owner('/api/team/backup')).body.workspace;
+  const restore=workspace=>target.owner('/api/team/import',{workspace});
+  const before=await load();
+  const ambiguous=structuredClone(original);
+  saveProduct(ambiguous,{sku:'TEA',name:'Another tea',stock:'0',price:'10',cost:'5',tax:'0',reorder:'0'});
+  for(const m of ambiguous.stockLog)delete m.productId;
+  const rejected=await restore(ambiguous);
+  assert.equal(rejected.status,422);
+  assert.match(rejected.body.error,/Legacy stock identities/);
+  await target.restart();
+  assert.deepEqual(await load(),before);
+  assert.equal((await restore(original)).status,200);
+  await target.restart();
+  assert.deepEqual(await load(),{...original,rev:1,stockLog:original.stockLog.map(m=>({...m,productId:original.products[0].id}))});
+  assert.equal((await restore(original)).status,409);
+});
+
+test('automatic backup snapshots are owner-only, data-only and bound to one login',async t=>{
+  const f=await fixture(t);await f.setup();
+  const path='/api/team/backup-version',email='folder-staff@example.test';
+  assert.equal((await f.outsider(path)).status,401);
+  const staff=f.browser(),code=await f.invite(email);
+  assert.equal((await staff('/api/auth/join',{email,password:pass,code})).status,200);
+  assert.equal((await staff(path)).status,403);
+  const a=await f.owner(path);
+  assert.equal(a.status,200);
+  assert.equal(a.headers.get('cache-control'),'no-store');
+  assert.deepEqual(a.body.workspace,(await f.owner('/api/team/backup')).body.workspace);
+  assert.match(a.body.scope,/^[a-f0-9]{64}$/);
+  assert.equal((await f.owner(path)).body.scope,a.body.scope);
+  assert.equal((await f.owner('/api/auth/logout',{})).status,200);
+  assert.equal((await f.owner(path)).status,401);
+  assert.equal((await f.owner('/api/auth/login',{email:'owner@example.test',password:pass})).status,200);
+  assert.notEqual((await f.owner(path)).body.scope,a.body.scope);
+});
+
+test('quoted checkout API rejects every basket mismatch without durable mutation',async t=>{
+  const f=await fixture(t), {owner}=f;
+  await f.setup();
+  const state=async()=> (await owner('/api/workspace')).body.workspace;
+  const command=async(type,payload)=>owner('/api/commands',{type,key:key(),rev:(await state()).rev,payload});
+  const product=async sku=>{
+    const res=await command('product',{sku,name:sku,price:'12.34',tax:'5',reorder:'0',stock:'6',cost:'2'});
+    assert.equal(res.status,200,JSON.stringify(res.body));
+    return res.body.result;
+  };
+  const a=await product('A'),b=await product('B'),c=await product('C');
+  const cart=[{id:a,quantity:2},{id:b,quantity:1}];
+  const quote=await command('order',{cart,customer:'Synthetic customer',discountAmount:'1.00'});
+  assert.equal(quote.status,200,JSON.stringify(quote.body));
+  const orderId=quote.body.result,before=await state();
+  for(const mismatch of [[...cart,{id:c,quantity:1}],[cart[0]],[cart[0],{id:c,quantity:1}],[{...cart[0],quantity:1},cart[1]],[...cart,cart[0]]]){
+    assert.equal((await command('sale',{orderId,cart:mismatch,method:'Cash'})).status,422);
+    assert.deepEqual(await state(),before);
+  }
+  await f.restart();
+  assert.deepEqual(await state(),before);
+  const envelope={type:'sale',key:key(),rev:before.rev,payload:{orderId,cart:[...cart].reverse(),method:'Cash'}};
+  const sale=await owner('/api/commands',envelope);
+  assert.equal(sale.status,200,JSON.stringify(sale.body));
+  const after=await state(), bill=after.invoices[0];
+  assert.equal(after.rev,before.rev+1);
+  assert.equal(bill.id,sale.body.result);
+  assert.equal(bill.total,before.orders[0].total);
+  assert.equal(after.orders[0].bill,bill.id);
+  assert.equal(after.orders[0].status,'Fulfilled');
+  assert.deepEqual([a,b,c].map(id=>after.products.find(p=>p.id===id).stock),[4,5,6]);
+  await f.restart();
+  const replay=await owner('/api/commands',envelope);
+  assert.equal(replay.status,200);
+  assert.equal(replay.body.result,bill.id);
+  assert.deepEqual(await state(),after);
 });

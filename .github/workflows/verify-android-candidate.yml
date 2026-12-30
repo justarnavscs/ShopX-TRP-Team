@@ -1,0 +1,124 @@
+name: Verify Android candidate
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: shopx-team-android-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  android-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+      - name: Provision official Android SDK tooling
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 emulator system-images;android-33;google_apis;x86_64'
+      - name: Prepare SDK and isolated QA signing material
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 required}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          command -v sdkmanager
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          box="$RUNNER_TEMP/shopx-android"
+          mkdir -m 700 "$box"
+          echo "SHOPX_ANDROID_BOX=$box" >> "$GITHUB_ENV"
+          umask 077
+          openssl rand -hex 24 > "$box/password"
+          keytool -genkeypair -keystore "$box/qa.p12" -storetype PKCS12 -storepass:file "$box/password" -keypass:file "$box/password" -alias qa -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=Disposable ShopX QA' >/dev/null
+          cert=$(keytool -exportcert -keystore "$box/qa.p12" -storepass:file "$box/password" -alias qa | sha256sum | cut -d' ' -f1)
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0" ANDROID_PLATFORM_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          export SHOPX_ANDROID_KEYSTORE="$box/qa.p12" SHOPX_ANDROID_KEY_ALIAS=qa SHOPX_ANDROID_PASSWORD_FILE="$box/password"
+          bash scripts/release/android/build-candidate.sh qa 100 "$cert" "$box/candidate.apk"
+          bash scripts/release/android/build-candidate.sh qa 101 "$cert" "$box/upgrade.apk"
+          # The ephemeral QA package must never pass the owner production gate.
+          if SHOPX_RELEASE_EDITION=team bash scripts/release/android/verify-release-apk.sh 'in.arnx.shopxteam.preview' "$cert" "$box/candidate.apk"; then exit 1; fi
+          echo "ANDROID_BUILD_TOOLS=$ANDROID_BUILD_TOOLS" >> "$GITHUB_ENV"
+          echo "SHOPX_ANDROID_BOX=$box" >> "$GITHUB_ENV"
+          sha256sum "$box/"*.apk
+      - name: Install emulator host libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpulse0 libgl1 libgl1-mesa-dri libegl1 libvulkan1 libnss3 libdbus-1-3 libx11-6 libxkbcommon-x11-0 libxcb-cursor0 libxext6 libxcomposite1 libxrandr2 libxi6 libxcursor1 libasound2t64
+      - name: Launch a fresh disposable Android 33 emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          emulator -version
+          emulator -accel-check
+          adb start-server
+          export ANDROID_AVD_HOME="$SHOPX_ANDROID_BOX/avd"
+          export ANDROID_USER_HOME="$SHOPX_ANDROID_BOX/android-user"
+          mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
+          echo no | avdmanager create avd --name shopx-ci --package 'system-images;android-33;google_apis;x86_64' --device 'pixel_2'
+          nohup emulator -avd shopx-ci -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -gpu swiftshader -no-metrics -memory 2048 -cores 2 -writable-system </dev/null > "$SHOPX_ANDROID_BOX/emulator.log" 2>&1 &
+          pid=$!
+          for attempt in $(seq 1 180); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo 'Emulator exited before boot'; tail -100 "$SHOPX_ANDROID_BOX/emulator.log"; exit 1
+            fi
+            if [ "$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" = 1 ]; then
+              adb -s emulator-5554 shell input keyevent 82
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Emulator did not finish booting'; tail -100 "$SHOPX_ANDROID_BOX/emulator.log"; exit 1
+      - name: Install fixture trust on the disposable emulator OS only
+        shell: bash
+        run: |
+          set -euo pipefail
+          serial=emulator-5554
+          cert=$(bash scripts/release/android/create-team-fixture-tls.sh "$SHOPX_ANDROID_BOX/tls" | tail -1)
+          test "$(adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          test "$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')" = 33
+          adb -s "$serial" root
+          adb -s "$serial" wait-for-device
+          adb -s "$serial" disable-verity
+          adb -s "$serial" reboot
+          timeout 180 adb -s "$serial" wait-for-device
+          timeout 180 bash -c 'until [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          adb -s "$serial" root
+          adb -s "$serial" wait-for-device
+          adb -s "$serial" remount
+          adb -s "$serial" push "$SHOPX_ANDROID_BOX/tls/$cert" "/system/etc/security/cacerts/$cert"
+          adb -s "$serial" shell chmod 644 "/system/etc/security/cacerts/$cert"
+          adb -s "$serial" shell restorecon "/system/etc/security/cacerts/$cert"
+          adb -s "$serial" reboot
+          timeout 180 adb -s "$serial" wait-for-device
+          timeout 180 bash -c 'until [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+      - name: Install exact client and perform HTTPS shared checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          box="$SHOPX_ANDROID_BOX"
+          node scripts/release/android/team-fixture.mjs "$PWD" "$box/tls" 18787 "$box/ready.json" &
+          fixture=$!
+          trap 'kill -TERM "$fixture" 2>/dev/null || true; wait "$fixture" 2>/dev/null || true' EXIT
+          for n in $(seq 1 50); do test ! -s "$box/ready.json" || break; kill -0 "$fixture"; sleep .2; done
+          test -s "$box/ready.json"
+          SHOPX_DISPOSABLE_EMULATOR=1 python3 scripts/release/android/android-runtime-smoke.py team --serial emulator-5554             --package in.arnx.shopxteam.preview --apk "$box/candidate.apk"             --sha256 "$(sha256sum "$box/candidate.apk" | cut -d' ' -f1)" --team-ready "$box/ready.json" --upgrade-apk "$box/upgrade.apk" --upgrade-sha256 "$(sha256sum "$box/upgrade.apk" | cut -d' ' -f1)"
+      - name: Remove synthetic signing material and emulator
+        if: always()
+        shell: bash
+        run: |
+          adb -s emulator-5554 emu kill || true
+          if [ -n "${SHOPX_ANDROID_BOX:-}" ]; then rm -rf -- "$SHOPX_ANDROID_BOX"; fi

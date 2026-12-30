@@ -1,0 +1,35 @@
+name: Verify installed Team Linux DEB
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  installed-team-deb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+      - name: Build and inspect unsigned Team host candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          deb="$RUNNER_TEMP/shopx-team-ci.deb"
+          bash packaging/linux/build-deb.sh "$version" "$(dirname "$(dirname "$(command -v node)")")" "$deb"
+          test "$(dpkg-deb -f "$deb" Package)" = shopx-trp-team
+          test "$(dpkg-deb -f "$deb" Version)" = "$version"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          mkdir "$RUNNER_TEMP/team-control"
+          dpkg-deb -e "$deb" "$RUNNER_TEMP/team-control"
+          for hook in preinst postinst prerm postrm; do test ! -e "$RUNNER_TEMP/team-control/$hook"; done
+          sha256sum "$deb"
+      - name: Install package without starting a host
+        run: sudo apt-get install -y --no-install-recommends "$RUNNER_TEMP/shopx-team-ci.deb"
+      - name: Exercise installed host with synthetic isolated data
+        run: node scripts/release/test-installed-linux-team.mjs "$(node -p 'require("./package.json").version')"

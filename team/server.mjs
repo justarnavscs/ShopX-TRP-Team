@@ -7,7 +7,7 @@ import {resolve,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
 import {DatabaseSync} from 'node:sqlite';
-import {blank,PERMISSIONS,cashMovement,today,toCents} from '../dist/core.mjs';
+import {LegacyIdentityError,blank,PERMISSIONS,cashMovement,today,toCents} from '../dist/core.mjs';
 import {TEAM_TEMPLATES,cleanTeamPermissions,teamModules} from '../dist/team-roles.mjs';
 import {migrate} from '../dist/erp.mjs';
 import {valid,apply} from '../dist/operations.mjs';
@@ -199,7 +199,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       if(method!=='GET'&&method!=='POST') bad(405,'Method not supported.');
       if(method==='POST'&&req.headers.origin!==origin) bad(403,'Open ShopX directly to submit changes.');
       if(method==='GET'&&p==='/') {
-        const html=readFileSync(join(assets,'index.html'),'utf8').replace('<head>','<head><meta name="shopx-mode" content="team">').replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/,'').replace('</head>','<link rel="stylesheet" href="./team-glass.css"></head>');
+        const html=readFileSync(join(assets,'index.html'),'utf8').replace('<head>','<head><meta name="shopx-mode" content="team">').replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/,'');
         res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(html); return;
       }
       if(method==='GET'&&/^\/[a-zA-Z0-9-]+\.(mjs|css|png|wasm|webmanifest|txt)$/.test(p)){
@@ -261,6 +261,12 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       const user=userOf(req);
       if(!user) bad(401,'Sign in to your ShopX team.');
       if(method==='GET'&&p==='/api/workspace') return json(res,200,snapshot(read(),user));
+      if(method==='GET'&&p==='/api/team/backup-version'){
+        mustOwner(user);
+        // Bind an open folder to this login. The marker is not a credential
+        // and is never included in the encrypted business snapshot.
+        return json(res,200,{workspace:dataBackup(read()),scope:hash('folder-v1:'+getCookie(req))});
+      }
       if(method==='GET'&&p==='/api/team/backup'){mustOwner(user);return json(res,200,{workspace:dataBackup(read())});}
       if(method==='GET'&&p==='/api/team/customers/template'){
         mustOwner(user);
@@ -364,12 +370,19 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       }
       if(p==='/api/team/import'){
         mustOwner(user);
-        const current=read();
-        if(current.rev!==0||get('SELECT 1 FROM receipts LIMIT 1')) bad(409,'Restore a backup only before entering any shared-company records.');
-        const next=dataBackup(valid(migrate(structuredClone(v.workspace))));
-        if(next.demo||next.invoices.some(b=>b.demo)) bad(422,'Choose a backup from a real company.');
-        saleReferences(next);
-        next.rev=current.rev+1;next.members=[];save(next);return json(res,200,snapshot(next,user));
+        const restored=inTx(()=>{
+          const current=read();
+          if(current.rev!==0||get('SELECT 1 FROM receipts LIMIT 1'))
+            bad(409,'Restore a backup only before entering any shared-company records.');
+          const next=dataBackup(valid(migrate(structuredClone(v.workspace))));
+          if(next.demo||next.invoices.some(b=>b.demo)) bad(422,'Choose a backup from a real company.');
+          saleReferences(next);
+          next.rev=current.rev+1;
+          next.members=[];
+          save(next);
+          return snapshot(next,user);
+        });
+        return json(res,200,restored);
       }
       if(p==='/api/query'){
         mustOwner(user);const s=read(),access=accessOf(user);
@@ -416,6 +429,7 @@ export function createTeam({directory,origin,tls,setupCode=token()}) {
       bad(404,'Not found.');
     }catch(error) {
       if(res.headersSent){res.destroy();return;}
+      if(error instanceof LegacyIdentityError)return json(res,422,{error:error.message});
       const status=error instanceof AppError?error.status:error?.code?.startsWith?.('ERR_SQLITE')?500:422;
       const message=status===500?'ShopX could not access its database.':status===422&&!(error instanceof AppError)?'ShopX rejected the data. Verify that values and backup format are valid.':error.message;
       json(res,status,{error:message});
