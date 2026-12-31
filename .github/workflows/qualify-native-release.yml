@@ -12,6 +12,7 @@ on:
         type: string
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: qualify-native-release
   cancel-in-progress: false
@@ -19,7 +20,7 @@ jobs:
   production-windows-x64:
     if: github.ref == 'refs/heads/main' && github.actor == 'justarnavscs'
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -42,61 +43,50 @@ jobs:
         env:
           SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $spec = ConvertFrom-Json $env:SHOPX_NATIVE_INPUT
-          $root = Join-Path $env:RUNNER_TEMP 'shopx-native-assets'
-          $signTool = Get-ChildItem -Path "${env:ProgramFiles(x86)}/Windows Kits/10/bin" -Recurse -Filter signtool.exe | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
-          if (!$signTool) { throw 'Windows SDK SignTool unavailable' }
-          foreach ($kind in @('candidate','previous')) {
-            $file = Join-Path $root "$kind.exe"
-            $record = $spec.$kind
-            if (('sha256:'+(Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()) -ne $record.digest) { throw 'Installer changed' }
-            $sig = Get-AuthenticodeSignature -FilePath $file
-            if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or !$sig.SignerCertificate) { throw 'Trusted timestamped Authenticode required' }
-            if ($sig.SignerCertificate.Subject -match '(?i)disposable|shopx qa|debug|test certificate') { throw 'QA certificate rejected' }
-            $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sig.SignerCertificate.RawData)).ToLowerInvariant()
-            if ($fingerprint -ne $spec.signer_sha256) { throw 'Wrong signer certificate' }
-            & $signTool.FullName verify /pa /all /tw $file
-            if ($LASTEXITCODE -ne 0) { throw 'Windows trust / timestamp validation failed' }
-          }
-      - name: Install exact candidate in disposable profile
+          & scripts/release/verify-native-windows-signatures.ps1 -RootPath (Join-Path $env:RUNNER_TEMP 'shopx-native-assets')
+      - name: Bind actual run attempt and production job identity
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $team = $env:GITHUB_REPOSITORY.EndsWith('-Team')
-          $folder = if ($team) { 'ShopX TRP Team Host' } else { 'ShopX TRP Solo' }
-          $app = Join-Path $env:LOCALAPPDATA "Programs/$folder"
-          if (Test-Path $app) { throw 'Fresh disposable runner required' }
-          $file = Join-Path $env:RUNNER_TEMP 'shopx-native-assets/candidate.exe'
-          $p = Start-Process -FilePath $file -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw 'Installer failed' }
-          if ((Get-Content "$app/build-info.txt")[0] -ne "source=$env:GITHUB_SHA") { throw 'Wrong installed source commit' }
-          "SHOPX_INSTALL_ROOT=$app" >> $env:GITHUB_ENV
-      - name: Installed synthetic checkout restart and encrypted recovery
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Job lookup failed' }
+          $matches = @($jobs.jobs | Where-Object { $_.name -eq 'production-windows-x64' -and $_.status -eq 'in_progress' -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.head_sha -eq $env:GITHUB_SHA })
+          if ($matches.Count -ne 1 -or $matches[0].id -le 0) { throw 'Exact production job identity unavailable' }
+          "SHOPX_NATIVE_JOB_ID=$($matches[0].id)" >> $env:GITHUB_ENV
+      - name: Bind exact predecessor and candidate metadata
+        shell: pwsh
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          node scripts/release/native-windows-pair.mjs (Join-Path $env:RUNNER_TEMP 'shopx-native-assets')
+          if ($LASTEXITCODE -ne 0) { throw 'Pair binding failed' }
+      - name: Installed predecessor checkout upgrade restart and encrypted recovery
         shell: pwsh
         env:
           SHOPX_DISPOSABLE_WINDOWS_RUNNER: '1'
-          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+          SHOPX_NATIVE_SIGNATURE_MODE: 'production'
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          if ($env:GITHUB_REPOSITORY.EndsWith('-Team')) {
-            node scripts/release/test-installed-windows-team.mjs $env:SHOPX_INSTALL_ROOT $version
-          } else {
-            npm ci --ignore-scripts
-            if ($LASTEXITCODE -ne 0) { throw 'Dependency install failed' }
-            node scripts/release/test-installed-windows-solo.mjs (Join-Path $env:SHOPX_INSTALL_ROOT 'ShopX-TRP-Solo.exe') $version
-          }
-          if ($LASTEXITCODE -ne 0) { throw 'Installed synthetic test failed' }
-          $spec = ConvertFrom-Json $env:SHOPX_NATIVE_INPUT
-          foreach ($kind in @('candidate','previous')) {
-            $file = Join-Path $env:RUNNER_TEMP "shopx-native-assets/$kind.exe"
-            if (('sha256:'+(Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()) -ne $spec.$kind.digest) { throw 'Installer bytes changed during test' }
-          }
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency install failed' }
+          node scripts/release/test-windows-version-upgrade.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Actual installed upgrade failed' }
+      - name: Recheck exact installer bytes and emit signed native qualification proof
+        shell: pwsh
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          node scripts/release/native-windows-pair.mjs --verify-bytes
+          if ($LASTEXITCODE -ne 0) { throw 'Installer bytes changed after recovery' }
       - name: Emit signed native qualification proof
         shell: pwsh
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
         run: |
-          throw 'BLOCKED: actual cross-version predecessor-to-final installed accounting and recovery upgrade adapter is not implemented. No proof emitted.'
+          node scripts/release/native-windows-pair.mjs --proof
+          if ($LASTEXITCODE -ne 0) { throw 'Exact proof binding failed' }
       - name: Remove private signed inputs
         if: always()
         shell: pwsh
