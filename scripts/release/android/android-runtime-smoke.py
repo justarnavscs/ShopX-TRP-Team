@@ -306,6 +306,20 @@ def run_team(device, activity, ready):
             device.find_label("Point of sale", seconds=60)
         else:
             raise
+    issue_team_receipt(device, data)
+    device.find_label("Receipt SX-00001")
+    after = owner_state(data, url)
+    require(len(after["invoices"]) == 1 and after["invoices"][0]["total"] == data["totalPaise"],
+            "Owner did not see the exact cashier receipt.")
+    require(next(p for p in after["products"] if p["sku"] == data["sku"])
+            ["stock"] == data["startingStock"] - 1, "Owner did not see the expected shared stock change.")
+    device.shell("am", "force-stop", device.package)
+    device.launch(activity)
+    device.find_label("Point of sale")
+    print("PASS Team emulator: exact APK, TLS sign-in, cashier receipt, shared owner stock, restart.")
+
+
+def issue_team_receipt(device, data):
     device.tap(device.find_label(data["productName"], contains=True))
     # On a portrait AVD the catalogue and checkout stack vertically. Scroll the
     # real native WebView viewport in bounded steps until the submit control is
@@ -335,16 +349,36 @@ def run_team(device, activity, ready):
                 labels.append(value)
         print("Team Android UI labels at checkout failure: " + " | ".join(labels[:80]))
         raise
-    device.find_label("Receipt SX-00001")
+
+
+def run_team_upgraded_sale(device, activity, ready):
+    data, url = load_fixture(ready)
+    before = owner_state(data, url)
+    require(len(before["invoices"]) == 1, "Expected exactly one predecessor receipt.")
+    require(next(p for p in before["products"] if p["sku"] == data["sku"])["stock"] == 1,
+            "Unexpected predecessor stock.")
+    issue_team_receipt(device, data)
+    device.find_label("Receipt SX-00002")
     after = owner_state(data, url)
-    require(len(after["invoices"]) == 1 and after["invoices"][0]["total"] == data["totalPaise"],
-            "Owner did not see the exact cashier receipt.")
-    require(next(p for p in after["products"] if p["sku"] == data["sku"])
-            ["stock"] == data["startingStock"] - 1, "Owner did not see the expected shared stock change.")
+    require(after["rev"] == before["rev"] + 1 and len(after["invoices"]) == 2,
+            "Upgrade checkout must commit exactly one new receipt.")
+    old = before["invoices"][0]
+    require(old in after["invoices"], "Historical receipt changed.")
+    new = next(i for i in after["invoices"] if i["id"] != old["id"])
+    require(new["total"] == data["totalPaise"], "New receipt total differs.")
+    product = next(p for p in after["products"] if p["sku"] == data["sku"])
+    require(product["stock"] == 0, "Exactly one stock decrement required.")
+    require(len(after["stockLog"]) == len(before["stockLog"]) + 1 and
+            all(m in after["stockLog"] for m in before["stockLog"]) and
+            any(m["productId"] == product["id"] and m["ref"] == new["id"] and m["quantity"] == -1
+                for m in after["stockLog"]), "Stock movement evidence differs.")
+    require(len(after["journal"]) > len(before["journal"]) and
+            all(j in after["journal"] for j in before["journal"]), "Historical journal changed.")
     device.shell("am", "force-stop", device.package)
     device.launch(activity)
     device.find_label("Point of sale")
-    print("PASS Team emulator: exact APK, TLS sign-in, cashier receipt, shared owner stock, restart.")
+    require(owner_state(data, url) == after, "Upgraded sale changed or duplicated on restart.")
+    print("PASS Team upgraded APK: second exact receipt, one stock decrement, historical journal and restart equality.")
 
 
 def run_team_host_switch(device, activity, ready):
@@ -352,7 +386,7 @@ def run_team_host_switch(device, activity, ready):
     first, first_url = load_fixture(ready)
     repo = Path(__file__).resolve().parents[3]
     before_first = owner_state(first, first_url)
-    require(len(before_first["invoices"]) == 1, "Expected first host's prior synthetic sale.")
+    require(len(before_first["invoices"]) == 2, "Expected first host's prior synthetic sale.")
     device.find_label("Point of sale")
     def enter_host(current, target):
         device.tap(device.find_label("Server", control=True))
@@ -369,7 +403,7 @@ def run_team_host_switch(device, activity, ready):
         require(device.editors(1)[0].get("text") == target, "New server address did not match.")
         device.tap(device.find_label("Connect securely", control=True))
         device.find_label("Sign in to ShopX", seconds=60)
-        require(not any(n.get("text") in ("Point of sale", "Receipt SX-00001") and centre(n)
+        require(not any(n.get("text") in ("Point of sale", "Receipt SX-00001", "Receipt SX-00002") and centre(n)
                         for n in device.ui()), "Old workspace visible after switching.")
     def login(data):
         device.find_label("Sign in to ShopX")
@@ -426,13 +460,13 @@ def run_team_revocation(device, activity, ready):
     data, url = load_fixture(ready)
     device.find_label("Point of sale")
     before = owner_state(data, url)
-    require(len(before["invoices"]) == 1, "Expected the prior synthetic sale.")
+    require(len(before["invoices"]) == 2, "Expected both synthetic sales.")
     require(owner_state(data, url, revoke=True) == before,
             "Revoking the fixture cashier changed company records.")
     # The active, idle native UI should refresh its authenticated workspace
     # without a restart; do not simulate logout or clear the package.
     device.find_label("Sign in to ShopX", seconds=75)
-    require(not any(n.get("text") in ("Point of sale", data["productName"], "Receipt SX-00001")
+    require(not any(n.get("text") in ("Point of sale", data["productName"], "Receipt SX-00001", "Receipt SX-00002")
                     and centre(n) for n in device.ui()),
             "Revoked cashier still sees the prior workspace.")
     device.shell("am", "force-stop", device.package)
@@ -443,7 +477,7 @@ def run_team_revocation(device, activity, ready):
     device.fill_empty(device.editors(2, seconds=60)[1], data["staffPassword"])
     device.tap(device.find_label("Sign in to ShopX", control=True))
     device.find_label("Email or password is incorrect.", seconds=60)
-    require(not any(n.get("text") in ("Point of sale", data["productName"], "Receipt SX-00001")
+    require(not any(n.get("text") in ("Point of sale", data["productName"], "Receipt SX-00001", "Receipt SX-00002")
                     and centre(n) for n in device.ui()),
             "Revoked sign-in revealed company data.")
     require(owner_state(data, url) == before,
@@ -478,6 +512,7 @@ def main():
     args = parser.parse_args()
     require(PACKAGE.fullmatch(args.package) and re.fullmatch(r"[a-f0-9]{64}", args.sha256),
             "Supply the expected app ID and exact APK SHA-256.")
+    require(args.edition != "team" or bool(args.upgrade_apk), "Team post-upgrade checkout requires both APKs.")
     require((args.edition == "team") == bool(args.team_ready), "Only Team requires its local fixture ready file.")
     require(byte_digest(args.apk) == args.sha256, "APK checksum does not match the intended artifact.")
     require(bool(args.upgrade_apk) == bool(args.upgrade_sha256), "Supply both upgrade APK and digest.")
@@ -513,6 +548,8 @@ def main():
             if data:
                 require(owner_state(data, url) == before, "Shared company changed during client upgrade.")
             print("PASS same-package, same-QA-signer upgrade and visible workspace; no application data deletion.")
+            if data:
+                run_team_upgraded_sale(device, activity, args.team_ready)
         if args.edition == "team":
             run_team_host_switch(device, activity, args.team_ready)
             run_team_revocation(device, activity, args.team_ready)
