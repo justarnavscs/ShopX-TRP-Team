@@ -1,41 +1,91 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 import assert from 'node:assert/strict';
 import {execFileSync,spawn,spawnSync} from 'node:child_process';
-import {mkdtemp,rm,stat,lstat,writeFile,readFile} from 'node:fs/promises';
+import {mkdtemp,rm,stat,lstat,writeFile,readFile,realpath} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {join,resolve,isAbsolute} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
 import {randomBytes,createHash} from 'node:crypto';
 
-const [runtime,version,priorVersion,priorSource,finalSource]=process.argv.slice(2);
-const exe=join(runtime,'node.exe'), server=join(runtime,'team','server.mjs');
-assert.match(priorSource,/^[0-9a-f]{40}$/);assert.match(finalSource,/^[0-9a-f]{40}$/);
-assert.notEqual(priorSource,finalSource);
-assert.equal(priorVersion,'0.0.9');assert.equal(version,'0.1.0');
 assert.equal(process.platform,'win32');
 assert.equal(process.env.GITHUB_ACTIONS,'true');
 assert.equal(process.env.RUNNER_ENVIRONMENT,'github-hosted');
 assert.equal(process.env.SHOPX_DISPOSABLE_WINDOWS_RUNNER,'1');
-assert.equal(execFileSync(exe,['--version'],{encoding:'utf8'}).trim(),'v24.24.0');
-assert.equal(JSON.parse(await readFile(join(runtime,'package.json'),'utf8')).version,priorVersion);
-assert.equal((await readFile(join(runtime,'build-info.txt'),'utf8')).split(/\r?\n/)[0],'source='+priorSource);
+assert.equal(process.argv.length,2,'Use SHOPX_QA_PAIR JSON, not positional paths');
 assert.ok(process.env.LOCALAPPDATA && process.env.RUNNER_TEMP);
-assert.equal(resolve(runtime).toLowerCase(),resolve(process.env.LOCALAPPDATA,'Programs','ShopX TRP Team Host').toLowerCase());
+const runtime=resolve(process.env.LOCALAPPDATA,'Programs','ShopX TRP Team Host');
+const exe=join(runtime,'node.exe'), server=join(runtime,'team','server.mjs');
 const profile=join(process.env.LOCALAPPDATA,'ShopX-TRP-Team');
 const profileDb=join(profile,'shopx.sqlite');
 await assert.rejects(lstat(profile),{code:'ENOENT'});
-const candidate=join(process.env.RUNNER_TEMP,'shopx-windows-candidate','ShopX-TRP-Team-Host-Windows-x64-Candidate.exe');
+await assert.rejects(lstat(runtime),{code:'ENOENT'});
 const digest=async file=>createHash('sha256').update(await readFile(file)).digest('hex');
-const installerDigest=await digest(candidate);
-const manifest=await readFile(join(process.env.RUNNER_TEMP,'shopx-windows-candidate','SHA256SUMS.txt'),'utf8');
-assert.equal(manifest.trim(),installerDigest+' *ShopX-TRP-Team-Host-Windows-x64-Candidate.exe');
-const previous=join(process.env.RUNNER_TEMP,'shopx-windows-predecessor','ShopX-TRP-Team-Host-Windows-x64-Candidate.exe');
-const predecessorDigest=await digest(previous);
-const previousManifest=await readFile(join(process.env.RUNNER_TEMP,'shopx-windows-predecessor','SHA256SUMS.txt'),'utf8');
-assert.equal(previousManifest.trim(),predecessorDigest+' *ShopX-TRP-Team-Host-Windows-x64-Candidate.exe');
-assert.notEqual(predecessorDigest,installerDigest);
+function parts(version) {
+  assert.match(version,/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/);
+  return version.split('.').map(BigInt);
+}
+function validatePair(pair,expectedSource,expectedVersion) {
+  assert.ok(pair && Object.keys(pair).sort().join(',')==='candidate,previous');
+  for(const item of [pair.previous,pair.candidate]){
+    assert.ok(item && Object.keys(item).sort().join(',')==='file,hash,source,version');
+    assert.ok(isAbsolute(item.file) && /\.exe$/i.test(item.file));
+    assert.match(item.hash,/^[0-9a-f]{64}$/);
+    assert.match(item.source,/^[0-9a-f]{40}$/);
+    parts(item.version);
+  }
+  assert.notEqual(resolve(pair.previous.file).toLowerCase(),resolve(pair.candidate.file).toLowerCase());
+  assert.notEqual(pair.previous.hash,pair.candidate.hash);
+  assert.notEqual(pair.previous.source,pair.candidate.source);
+  assert.equal(pair.previous.source,process.env.SHOPX_PRIOR_SHA,'Stale predecessor source');
+  assert.equal(pair.previous.version,process.env.SHOPX_PRIOR_VERSION,'Stale predecessor version');
+  assert.equal(pair.candidate.source,expectedSource,'Stale candidate source');
+  assert.equal(pair.candidate.version,expectedVersion,'Stale candidate version');
+  const a=parts(pair.previous.version),b=parts(pair.candidate.version);
+  const i=a.findIndex((n,index)=>n!==b[index]);
+  assert.ok(i>=0 && a[i]<b[i],'Candidate version must strictly increase');
+}
+const pair=JSON.parse(process.env.SHOPX_QA_PAIR);
+const expectedSource=process.env.SHOPX_FINAL_SHA;
+const expectedVersion=process.env.SHOPX_FINAL_VERSION;
+validatePair(pair,expectedSource,expectedVersion);
+const clone=()=>structuredClone(pair);
+for(const change of [
+ p=>{p.candidate.version=p.previous.version;},
+ p=>{p.previous.version='999999999.0.0';},
+ p=>{p.candidate.source=p.previous.source;},
+ p=>{p.candidate.hash=p.previous.hash;},
+ p=>{p.candidate.file=p.previous.file;},
+ p=>{p.candidate.hash='invalid';},
+ p=>{p.previous.version='0.01.0';},
+ p=>{p.previous.source='0'.repeat(40);},
+ p=>{p.previous.version='0.0.8';}
+]){
+  const invalid=clone(); change(invalid);
+  assert.throws(()=>validatePair(invalid,expectedSource,expectedVersion));
+}
+assert.throws(()=>validatePair(pair,'0'.repeat(40),expectedVersion));
+assert.throws(()=>validatePair(pair,expectedSource,'999999999.0.0'));
+console.log('PASS QA pair metadata negatives: stale predecessor and candidate source/version, non-increasing versions, duplicate paths/digests and malformed metadata rejected.');
+const {previous,candidate}=pair;
+const {version,source:finalSource}=candidate;
+const {version:priorVersion,source:priorSource}=previous;
+async function verifyBytes(item){
+  // Never follow symlinks or special files; inputs are confined to the
+  // disposable hosted runner temporary directory, not a user's PC.
+  const path=resolve(item.file);
+  assert.ok(path.toLowerCase().startsWith(resolve(process.env.RUNNER_TEMP).toLowerCase()+'\\'));
+  const actual=await realpath(path);
+  assert.equal(actual.toLowerCase(),path.toLowerCase(),'Installer resolved through a junction or alias');
+  const stat=await lstat(path);
+  assert.ok(stat.isFile()&&!stat.isSymbolicLink());
+  assert.equal(await digest(path),item.hash,'Exact installer digest mismatch');
+}
+await verifyBytes(previous);await verifyBytes(candidate);
+await assert.rejects(verifyBytes({...candidate,hash:(candidate.hash[0]==='0'?'1':'0')+candidate.hash.slice(1)}),/digest mismatch/);
+console.log('PASS modified expected digest rejected before installation.');
+const installerDigest=candidate.hash, predecessorDigest=previous.hash;
 const scratch=await mkdtemp(join(tmpdir(),'shopx-team-installed-'));
 function runInstaller(file,install){
   // Start-Process -Wait also waits for Inno's temporary child uninstaller.
@@ -85,6 +135,11 @@ async function checked(host,path,body,status=200){
   const result=await host.request(path,body);assert.equal(result.status,status,JSON.stringify(result.body));return result.body;
 }
 try{
+  runInstaller(previous.file,true);
+  await verifyBytes(previous);
+  assert.equal(execFileSync(exe,['--version'],{encoding:'utf8'}).trim(),'v24.24.0');
+  assert.equal(JSON.parse(await readFile(join(runtime,'package.json'),'utf8')).version,priorVersion);
+  assert.equal((await readFile(join(runtime,'build-info.txt'),'utf8')).split(/\r?\n/)[0],'source='+priorSource);
   const sourcePath=join(scratch,'source'),targetPath=join(scratch,'target');
   const check=spawnSync(exe,[server,'--check'],{cwd:scratch,env:{...env,SHOPX_DATA:sourcePath},encoding:'utf8',timeout:8000});
   assert.equal(check.status,0,check.stderr);
@@ -103,8 +158,8 @@ try{
   await source.stop();
   assert.ok((await stat(profileDb)).size>0);
   const beforeInstaller=await digest(profileDb);
-  assert.equal(await digest(candidate),installerDigest);
-  runInstaller(candidate,true);
+  await verifyBytes(candidate);
+  runInstaller(candidate.file,true);
   assert.equal(await digest(profileDb),beforeInstaller,'In-place installer modified the existing company database');
   assert.equal(JSON.parse(await readFile(join(runtime,'package.json'),'utf8')).version,version);
   assert.equal((await readFile(join(runtime,'build-info.txt'),'utf8')).split(/\r?\n/)[0],'source='+finalSource);
@@ -114,7 +169,7 @@ try{
   const upgraded=(await checked(source,'/api/team/backup')).workspace;
   // Existing live database retains the original legacy rows; clean import
   // normalizes their stable product identity. Assert both exact representations.
-  const migrated={...original,stockLog:original.stockLog.map(move=>({...move,productId:original.products[0].id}))};
+  const migrated={...original,stockLog:original.stockLog.map(move=>{if(move.productId)return move;assert.equal(move.sku,original.products[0].sku);return {...move,productId:original.products[0].id};})};
   assert.deepEqual(upgraded,original);
   assert.equal((await checked(source,'/api/commands',sale)).result,receipt.result);
   assert.deepEqual((await checked(source,'/api/team/backup')).workspace,original);
@@ -128,7 +183,7 @@ try{
   const sealed=await verifiedBackup(upgraded,pass,valid);
   const path=join(scratch,'encrypted.json');
   await writeFile(path,sealed,{flag:'wx',mode:0o600});
-  console.log('PASS distinct unsigned Windows QA upgrade 0.0.9 -> 0.1.0; original owner login, unchanged books, stock, receipt retry and restart preserved.');
+  console.log(`PASS distinct unsigned Windows QA upgrade ${priorVersion} -> ${version}; original owner login, unchanged books, stock, receipt retry and restart preserved.`);
   console.log('Predecessor SHA256 '+predecessorDigest+'; candidate SHA256 '+installerDigest);
   let target=await launch(targetPath);
   assert.ok(target.code);
@@ -182,6 +237,8 @@ try{
   assert.deepEqual((await checked(source,'/api/team/backup')).workspace,after);
   await source.stop();
   console.log('PASS fresh post-upgrade sale, exact old receipt and historical accounting records, one stock decrement and idempotent restart.');
+  await verifyBytes(previous);await verifyBytes(candidate);
+  console.log('PASS exact predecessor/candidate installer bytes unchanged through recovery and restart.');
   console.log('Installed Team host: bundled Node, isolated synthetic setup, idempotent ₹25 checkout, exact durable recovery, invalid/overwrite refusal PASS.');
 }finally{
   for(const child of children){
