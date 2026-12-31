@@ -1,0 +1,81 @@
+name: QA Windows version upgrade
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qa-windows-version-upgrade.yml'
+      - 'scripts/release/test-windows-version-upgrade.mjs'
+permissions:
+  contents: read
+jobs:
+  windows-cross-version-qa:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 23aeff0b2434dace5d8485c38039045f4368a8c6
+          path: predecessor
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+          architecture: x64
+      - name: Build and bind distinct private QA predecessor and candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function CheckedGit($arguments) {
+            & git @arguments
+            if ($LASTEXITCODE -ne 0) {throw 'Git failed'}
+          }
+          $candidate = Join-Path $env:GITHUB_WORKSPACE 'candidate'
+          $prior = Join-Path $env:GITHUB_WORKSPACE 'predecessor'
+          $runtime = Split-Path (Get-Command node.exe).Source
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          Set-Location $prior
+          if ((git rev-parse HEAD).Trim() -ne '23aeff0b2434dace5d8485c38039045f4368a8c6') {throw 'Wrong historical source'}
+          # Old source did not ship a Windows installer. Add only the reviewed
+          # current installer recipe and a lower private QA package version.
+          New-Item -ItemType Directory -Path 'packaging/windows' -Force | Out-Null
+          Copy-Item "$candidate/packaging/windows/build.ps1","$candidate/packaging/windows/setup.iss" -Destination 'packaging/windows'
+          node -e "const fs=require('node:fs');const p='package.json';const v=JSON.parse(fs.readFileSync(p));v.version='0.0.9';fs.writeFileSync(p,JSON.stringify(v,null,2)+'\n')"
+          if ($LASTEXITCODE -ne 0) {throw 'QA version failed'}
+          CheckedGit @('add','package.json','packaging/windows')
+          CheckedGit @('-c','user.name=ShopX QA','-c','user.email=qa@example.invalid','commit','-m','Ephemeral historical source private QA packaging only')
+          $priorSha = (git rev-parse HEAD).Trim()
+          Write-Host "Predecessor parent 23aeff0b2434dace5d8485c38039045f4368a8c6; ephemeral packaging commit $priorSha"
+          $priorOut = Join-Path $env:RUNNER_TEMP 'shopx-windows-predecessor'
+          & "$prior/packaging/windows/build.ps1" -Runtime $runtime -OutputDirectory $priorOut -Compiler $compiler
+          Set-Location $candidate
+          $finalSha = (git rev-parse HEAD).Trim()
+          if ($priorSha -eq $finalSha) {throw 'Same source'}
+          & "$candidate/packaging/windows/build.ps1" -Runtime $runtime -OutputDirectory (Join-Path $env:RUNNER_TEMP 'shopx-windows-candidate') -Compiler $compiler
+          function QAInput($root,$source,$version) {
+            $setups = @(Get-ChildItem -LiteralPath $root -Filter '*.exe' -File)
+            if ($setups.Count -ne 1) {throw 'Expected exactly one disposable installer'}
+            $setup = $setups[0].FullName
+            $digest = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLowerInvariant()
+            if ((Get-Content "$root/SHA256SUMS.txt") -ne "$digest *$([IO.Path]::GetFileName($setup))") {throw 'Installer digest mismatch'}
+            return @{file=$setup;hash=$digest;source=$source;version=$version}
+          }
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($finalSha -ne '${{ github.event.pull_request.head.sha }}') {throw 'Stale candidate SHA'}
+          $pair = @{previous=(QAInput $priorOut $priorSha '0.0.9');candidate=(QAInput (Join-Path $env:RUNNER_TEMP 'shopx-windows-candidate') $finalSha $version)}
+          "SHOPX_QA_PAIR=$($pair | ConvertTo-Json -Compress -Depth 4)" >> $env:GITHUB_ENV
+          "SHOPX_PRIOR_SHA=$priorSha" >> $env:GITHUB_ENV
+          "SHOPX_PRIOR_VERSION=0.0.9" >> $env:GITHUB_ENV
+          "SHOPX_FINAL_SHA=$finalSha" >> $env:GITHUB_ENV
+          "SHOPX_FINAL_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Native upgrade with populated profile and encrypted clean-host restoration
+        env:
+          SHOPX_DISPOSABLE_WINDOWS_RUNNER: '1'
+        shell: pwsh
+        run: |
+          node candidate/scripts/release/test-windows-version-upgrade.mjs
+          if ($LASTEXITCODE -ne 0) {throw 'Native upgrade gate failed'}

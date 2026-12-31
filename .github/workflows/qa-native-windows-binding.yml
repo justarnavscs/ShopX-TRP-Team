@@ -1,0 +1,51 @@
+name: QA signed Windows adapter validation
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qualify-native-release.yml'
+      - '.github/workflows/qa-native-windows-binding.yml'
+      - 'scripts/release/native-windows-pair.mjs'
+      - 'scripts/release/verify-native-windows-signatures.ps1'
+      - 'scripts/release/test-windows-version-upgrade.mjs'
+permissions:
+  contents: read
+jobs:
+  validate-windows-signed-adapter:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+      - name: Synthetic exact-pair and proof binding validation
+        shell: pwsh
+        run: |
+          node scripts/release/native-windows-pair.mjs --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Binding tests failed' }
+          node scripts/release/native-draft-assets.mjs --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Acquisition tests failed' }
+          node --check scripts/release/test-windows-version-upgrade.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Adapter syntax failed' }
+      - name: Reject an unsigned synthetic fixture and changed bytes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'shopx-signature-negative'
+          New-Item -ItemType Directory $root | Out-Null
+          Set-Content -LiteralPath "$root/candidate.exe" -Value 'synthetic unsigned QA fixture'
+          Set-Content -LiteralPath "$root/previous.exe" -Value 'synthetic unsigned predecessor fixture'
+          $spec = @{signer_sha256=('0'*64);candidate=@{digest='sha256:'+(Get-FileHash -Algorithm SHA256 "$root/candidate.exe").Hash.ToLowerInvariant()};previous=@{digest='sha256:'+(Get-FileHash -Algorithm SHA256 "$root/previous.exe").Hash.ToLowerInvariant()}}
+          $env:SHOPX_NATIVE_INPUT = $spec | ConvertTo-Json -Compress
+          $rejected = $false
+          try { & scripts/release/verify-native-windows-signatures.ps1 -RootPath $root } catch { if ($_.Exception.Message -notmatch 'Trusted timestamped Authenticode required') { throw }; $rejected = $true }
+          if (!$rejected) { throw 'Unsigned input was accepted' }
+          $spec.candidate.digest = 'sha256:'+('0'*64)
+          $env:SHOPX_NATIVE_INPUT = $spec | ConvertTo-Json -Compress
+          $rejected = $false
+          try { & scripts/release/verify-native-windows-signatures.ps1 -RootPath $root } catch { if ($_.Exception.Message -notmatch 'Installer changed') { throw }; $rejected = $true }
+          if (!$rejected) { throw 'Changed bytes accepted' }
+          Write-Host 'PASS unsigned fixture and changed digest rejected by actual signature gate.'

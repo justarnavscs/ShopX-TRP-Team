@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 import ssl
+import socket
+import tempfile
 import stat
 import subprocess
 import time
@@ -153,7 +155,7 @@ def load_fixture(ready):
     return data, url
 
 
-def owner_state(data, url):
+def owner_state(data, url, *, revoke=False):
     # TLS still validates against the just-created fixture CA. Host must match Team's configured origin.
     conn = http.client.HTTPSConnection("127.0.0.1", url.port, timeout=8,
                                        context=ssl.create_default_context(cafile=data["caPath"]))
@@ -168,12 +170,90 @@ def owner_state(data, url):
         cookie = header.split(";", 1)[0]
         require(res.status == 200 and cookie.startswith("__Host-shopx=") and
                 "Secure" in header and "HttpOnly" in header, "Owner fixture session failed.")
+        if revoke:
+            conn.request("POST", "/api/team/revoke", json.dumps({"email": data["email"]}),
+                         {"Content-Type": "application/json", "Origin": data["origin"],
+                          "Host": url.netloc, "Cookie": cookie})
+            res = conn.getresponse()
+            require(res.status == 200 and json.loads(res.read()).get("ok") is True,
+                    "Owner revocation of disposable fixture failed.")
         conn.request("GET", "/api/workspace", headers={"Cookie": cookie, "Host": url.netloc})
         res = conn.getresponse()
         require(res.status == 200, "Owner could not read the isolated fixture.")
         return json.loads(res.read())["workspace"]
     finally:
         conn.close()
+
+
+def run_team_boundaries(device, activity, ready):
+    """Fail closed at the native connection entry point, before typing credentials."""
+    trusted, trusted_url = load_fixture(ready)
+    repo = Path(__file__).resolve().parents[3]
+
+    def reject(address, expected):
+        device.shell("am", "force-stop", device.package)
+        device.launch(activity)
+        device.find_label("Team server address")
+        field = device.editors(1)[0]
+        require(not field.get("text") or field.get("text") == "https://shop.example.com:8787",
+                "Rejected host was unexpectedly remembered.")
+        device.fill_empty(field, address)
+        device.tap(device.find_label("Connect securely", control=True))
+        device.find_label(expected, seconds=40)
+        nodes = device.ui()
+        require(not any(n.get("text") == "Sign in to ShopX" or n.get("text") == "Point of sale"
+                        for n in nodes), "Rejected host reached the sign-in/workspace.")
+        device.shell("am", "force-stop", device.package)
+        device.launch(activity)
+        field = device.editors(1)[0]
+        require(not field.get("text") or field.get("text") == "https://shop.example.com:8787",
+                "Rejected host was persisted across relaunch.")
+
+    # A cleartext address is rejected before any network request.
+    reject(trusted["origin"].replace("https:", "http:", 1),
+           "Enter an HTTPS server address, without a sign-in path, username, or password.")
+    # Hold a local port reserved but not listening; no external service is contacted.
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        reject(f"https://10.0.2.2:{closed.getsockname()[1]}",
+               "Could not reach the Team host. Check that it is running and your phone can reach its network.")
+    print("PASS Team native connection: cleartext and inaccessible local host rejected without saving address.")
+
+    # A second real Team host has a distinct synthetic CA, deliberately NOT installed
+    # on Android. Its authenticated fixture is checked on the host with normal TLS.
+    with tempfile.TemporaryDirectory(prefix="shopx-untrusted-") as temp:
+        tls = Path(temp) / "tls"
+        marker = Path(temp) / "ready.json"
+        subprocess.run(["bash", str(repo / "scripts/release/android/create-team-fixture-tls.sh"), str(tls)],
+                       check=True, capture_output=True, timeout=30)
+        require(byte_digest(tls / "fixture-root.pem") != byte_digest(Path(trusted["caPath"])),
+                "Negative fixture must have a different certificate authority.")
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        proc = subprocess.Popen(["node", str(repo / "scripts/release/android/team-fixture.mjs"),
+                                 str(repo), str(tls), str(port), str(marker)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 30
+            while not marker.is_file() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.2)
+            negative, negative_url = load_fixture(marker)
+            before = owner_state(negative, negative_url)
+            require(not before["invoices"], "Negative fixture must be initialized with no receipts.")
+            reject(negative["origin"],
+                   "Android could not verify this server’s HTTPS certificate. Ask the owner to fix the secure connection.")
+            require(owner_state(negative, negative_url) == before,
+                    "Rejected certificate changed the isolated second company.")
+            print("PASS Team native connection: initialized HTTPS host with untrusted CA rejected, no sign-in or saved host.")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+    device.shell("am", "force-stop", device.package)
 
 
 def run_team(device, activity, ready):
@@ -184,8 +264,19 @@ def run_team(device, activity, ready):
     device.launch(activity)
     device.find_label("Team server address")
     device.fill_empty(device.editors(1)[0], data["origin"])
+    require(device.editors(1)[0].get("text") == data["origin"],
+            "Trusted synthetic server address was not entered exactly.")
     device.tap(device.find_label("Connect securely", control=True))
-    device.find_label("Sign in to ShopX")
+    try:
+        device.find_label("Sign in to ShopX", seconds=65)
+    except RuntimeError:
+        # Retry only a still-visible native connection form with the exact
+        # original trusted origin; never alter trust or enter credentials elsewhere.
+        labels = {n.get("text", "") for n in device.ui() if centre(n)}
+        if "Connect securely" not in labels or data["origin"] not in labels:
+            raise
+        device.tap(device.find_label("Connect securely", control=True))
+        device.find_label("Sign in to ShopX", seconds=65)
     try:
         first, _ = device.editors(2, seconds=60)
     except RuntimeError:
@@ -256,6 +347,110 @@ def run_team(device, activity, ready):
     print("PASS Team emulator: exact APK, TLS sign-in, cashier receipt, shared owner stock, restart.")
 
 
+def run_team_host_switch(device, activity, ready):
+    """Use the actual Server control between isolated initialized HTTPS origins."""
+    first, first_url = load_fixture(ready)
+    repo = Path(__file__).resolve().parents[3]
+    before_first = owner_state(first, first_url)
+    require(len(before_first["invoices"]) == 1, "Expected first host's prior synthetic sale.")
+    device.find_label("Point of sale")
+    def enter_host(current, target):
+        device.tap(device.find_label("Server", control=True))
+        device.find_label("Team server address")
+        field = device.editors(1)[0]
+        require(field.get("text") == current, "Server chooser did not display the current host.")
+        device.tap(field)
+        device.shell("input", "keyevent", "123") # MOVE_END
+        device.shell("input", "keyevent", *["67"] * len(current))
+        field = device.editors(1)[0]
+        require(not field.get("text") or field.get("text") == "https://shop.example.com:8787",
+                "Could not clear the old server address.")
+        device.fill_empty(field, target)
+        require(device.editors(1)[0].get("text") == target, "New server address did not match.")
+        device.tap(device.find_label("Connect securely", control=True))
+        device.find_label("Sign in to ShopX", seconds=60)
+        require(not any(n.get("text") in ("Point of sale", "Receipt SX-00001") and centre(n)
+                        for n in device.ui()), "Old workspace visible after switching.")
+    def login(data):
+        device.find_label("Sign in to ShopX")
+        device.fill_empty(device.editors(2, seconds=60)[0], data["email"])
+        device.fill_empty(device.editors(2, seconds=60)[1], data["staffPassword"])
+        device.tap(device.find_label("Sign in to ShopX", control=True))
+        device.find_label("Point of sale", seconds=60)
+    with tempfile.TemporaryDirectory(prefix="shopx-trusted-switch-") as temp:
+        marker, audit = Path(temp) / "ready.json", Path(temp) / "cookie-presence.txt"
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        # The second independently initialized host uses the existing designated
+        # QA CA. Same hostname and distinct port deliberately test cookie scope.
+        proc = subprocess.Popen(["node", str(repo / "scripts/release/android/team-fixture.mjs"),
+                                 str(repo), str(Path(first["caPath"]).parent), str(port),
+                                 str(marker), str(audit)], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 30
+            while not marker.is_file() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.2)
+            second, second_url = load_fixture(marker)
+            require(second["origin"] != first["origin"] and
+                    second["staffPassword"] != first["staffPassword"], "Hosts must differ.")
+            before_second = owner_state(second, second_url)
+            require(not before_second["invoices"], "Second host must not have receipts.")
+            # Remove presence-only observations from the synthetic owner's setup/read.
+            audit.write_text("")
+            enter_host(first["origin"], second["origin"])
+            observations = audit.read_text().splitlines()
+            require(observations and all(x == "none" for x in observations),
+                    "Second host received a cookie before its independent sign-in.")
+            print("PASS Team native switch: second trusted origin received no previous cookie before sign-in.")
+            login(second)
+            require(owner_state(second, second_url) == before_second,
+                    "Connecting to second company changed its books.")
+            enter_host(second["origin"], first["origin"])
+            login(first)
+            require(owner_state(first, first_url) == before_first,
+                    "Switching hosts changed original company records.")
+            print("PASS Team native switch: independent sign-in on second host and return to first, both companies unchanged.")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+def run_team_revocation(device, activity, ready):
+    """Revoke only the already-authenticated synthetic cashier, while APK is open."""
+    data, url = load_fixture(ready)
+    device.find_label("Point of sale")
+    before = owner_state(data, url)
+    require(len(before["invoices"]) == 1, "Expected the prior synthetic sale.")
+    require(owner_state(data, url, revoke=True) == before,
+            "Revoking the fixture cashier changed company records.")
+    # The active, idle native UI should refresh its authenticated workspace
+    # without a restart; do not simulate logout or clear the package.
+    device.find_label("Sign in to ShopX", seconds=75)
+    require(not any(n.get("text") in ("Point of sale", data["productName"], "Receipt SX-00001")
+                    and centre(n) for n in device.ui()),
+            "Revoked cashier still sees the prior workspace.")
+    device.shell("am", "force-stop", device.package)
+    device.launch(activity)
+    device.find_label("Sign in to ShopX")
+    first, _ = device.editors(2, seconds=60)
+    device.fill_empty(first, data["email"])
+    device.fill_empty(device.editors(2, seconds=60)[1], data["staffPassword"])
+    device.tap(device.find_label("Sign in to ShopX", control=True))
+    device.find_label("Email or password is incorrect.", seconds=60)
+    require(not any(n.get("text") in ("Point of sale", data["productName"], "Receipt SX-00001")
+                    and centre(n) for n in device.ui()),
+            "Revoked sign-in revealed company data.")
+    require(owner_state(data, url) == before,
+            "Revoked sign-in changed accounting records.")
+    print("PASS Team native revocation: active cashier session expired in foreground, restart and revoked sign-in denied, owner records unchanged.")
+
+
 def run_solo(device, activity):
     require(device.shell("settings", "get", "global", "airplane_mode_on") == "1",
             "Solo runtime gate requires a fresh AVD in airplane mode.")
@@ -296,6 +491,14 @@ def main():
         installed = device.adb("install", "--no-streaming", str(args.apk), timeout=90)
         require(installed.splitlines()[-1] == "Success", "Fresh installation failed.")
         if args.edition == "team":
+            run_team_boundaries(device, activity, args.team_ready)
+            # Independent positive trial with clean app state. Only this just-installed
+            # synthetic QA package on the preflight-checked disposable AVD is removed.
+            require(device.adb("uninstall", device.package, timeout=60).splitlines()[-1] == "Success",
+                    "Could not remove the disposable negative-test package.")
+            device.preflight()
+            require(device.adb("install", "--no-streaming", str(args.apk), timeout=90).splitlines()[-1] == "Success",
+                    "Fresh positive-test APK installation failed.")
             run_team(device, activity, args.team_ready)
         else:
             run_solo(device, activity)
@@ -310,6 +513,9 @@ def main():
             if data:
                 require(owner_state(data, url) == before, "Shared company changed during client upgrade.")
             print("PASS same-package, same-QA-signer upgrade and visible workspace; no application data deletion.")
+        if args.edition == "team":
+            run_team_host_switch(device, activity, args.team_ready)
+            run_team_revocation(device, activity, args.team_ready)
     finally:
         device.close()
 
