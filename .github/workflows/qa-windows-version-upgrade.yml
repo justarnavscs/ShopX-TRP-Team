@@ -26,7 +26,7 @@ jobs:
         with:
           node-version: '24.24.0'
           architecture: x64
-      - name: Build distinct private QA predecessor and candidate; install predecessor
+      - name: Build and bind distinct private QA predecessor and candidate
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -56,20 +56,26 @@ jobs:
           $finalSha = (git rev-parse HEAD).Trim()
           if ($priorSha -eq $finalSha) {throw 'Same source'}
           & "$candidate/packaging/windows/build.ps1" -Runtime $runtime -OutputDirectory (Join-Path $env:RUNNER_TEMP 'shopx-windows-candidate') -Compiler $compiler
-          $setup = (Get-ChildItem -LiteralPath $priorOut -Filter '*.exe' -File).FullName
-          $digest = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLowerInvariant()
-          if ((Get-Content "$priorOut/SHA256SUMS.txt") -ne "$digest *$([IO.Path]::GetFileName($setup))") { throw 'Predecessor digest mismatch' }
-          $app = Join-Path $env:LOCALAPPDATA 'Programs/ShopX TRP Team Host'
-          if (Test-Path -LiteralPath $app) {throw 'Fresh disposable runner required'}
-          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait -PassThru
-          if ($p.ExitCode -ne 0) {throw "Predecessor installer exit $($p.ExitCode)"}
-          "SHOPX_INSTALL_ROOT=$app" >> $env:GITHUB_ENV
+          function QAInput($root,$source,$version) {
+            $setups = @(Get-ChildItem -LiteralPath $root -Filter '*.exe' -File)
+            if ($setups.Count -ne 1) {throw 'Expected exactly one disposable installer'}
+            $setup = $setups[0].FullName
+            $digest = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLowerInvariant()
+            if ((Get-Content "$root/SHA256SUMS.txt") -ne "$digest *$([IO.Path]::GetFileName($setup))") {throw 'Installer digest mismatch'}
+            return @{file=$setup;hash=$digest;source=$source;version=$version}
+          }
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($finalSha -ne '${{ github.event.pull_request.head.sha }}') {throw 'Stale candidate SHA'}
+          $pair = @{previous=(QAInput $priorOut $priorSha '0.0.9');candidate=(QAInput (Join-Path $env:RUNNER_TEMP 'shopx-windows-candidate') $finalSha $version)}
+          "SHOPX_QA_PAIR=$($pair | ConvertTo-Json -Compress -Depth 4)" >> $env:GITHUB_ENV
           "SHOPX_PRIOR_SHA=$priorSha" >> $env:GITHUB_ENV
+          "SHOPX_PRIOR_VERSION=0.0.9" >> $env:GITHUB_ENV
           "SHOPX_FINAL_SHA=$finalSha" >> $env:GITHUB_ENV
+          "SHOPX_FINAL_VERSION=$version" >> $env:GITHUB_ENV
       - name: Native upgrade with populated profile and encrypted clean-host restoration
         env:
           SHOPX_DISPOSABLE_WINDOWS_RUNNER: '1'
         shell: pwsh
         run: |
-          node candidate/scripts/release/test-windows-version-upgrade.mjs $env:SHOPX_INSTALL_ROOT 0.1.0 0.0.9 $env:SHOPX_PRIOR_SHA $env:SHOPX_FINAL_SHA
+          node candidate/scripts/release/test-windows-version-upgrade.mjs
           if ($LASTEXITCODE -ne 0) {throw 'Native upgrade gate failed'}
