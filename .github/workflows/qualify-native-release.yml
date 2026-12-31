@@ -1,0 +1,140 @@
+name: Qualify signed native release
+on:
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: 'Owner-approved Windows candidate and previous draft asset JSON'
+        required: true
+        type: string
+      android:
+        description: 'Owner-approved Android candidate and previous draft asset JSON'
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: qualify-native-release
+  cancel-in-progress: false
+jobs:
+  production-windows-x64:
+    if: github.ref == 'refs/heads/main' && github.actor == 'justarnavscs'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+          architecture: x64
+      - name: Acquire exact draft assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          node scripts/release/native-draft-assets.mjs windows (Join-Path $env:RUNNER_TEMP 'shopx-native-assets')
+          if ($LASTEXITCODE -ne 0) { throw 'Draft acquisition failed' }
+      - name: Validate Windows Authenticode, timestamp and owner fingerprint
+        shell: pwsh
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          & scripts/release/verify-native-windows-signatures.ps1 -RootPath (Join-Path $env:RUNNER_TEMP 'shopx-native-assets')
+      - name: Bind actual run attempt and production job identity
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Job lookup failed' }
+          $matches = @($jobs.jobs | Where-Object { $_.name -eq 'production-windows-x64' -and $_.status -eq 'in_progress' -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.head_sha -eq $env:GITHUB_SHA })
+          if ($matches.Count -ne 1 -or $matches[0].id -le 0) { throw 'Exact production job identity unavailable' }
+          "SHOPX_NATIVE_JOB_ID=$($matches[0].id)" >> $env:GITHUB_ENV
+      - name: Bind exact predecessor and candidate metadata
+        shell: pwsh
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          node scripts/release/native-windows-pair.mjs (Join-Path $env:RUNNER_TEMP 'shopx-native-assets')
+          if ($LASTEXITCODE -ne 0) { throw 'Pair binding failed' }
+      - name: Installed predecessor checkout upgrade restart and encrypted recovery
+        shell: pwsh
+        env:
+          SHOPX_DISPOSABLE_WINDOWS_RUNNER: '1'
+          SHOPX_NATIVE_SIGNATURE_MODE: 'production'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency install failed' }
+          node scripts/release/test-windows-version-upgrade.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Actual installed upgrade failed' }
+      - name: Recheck exact installer bytes and emit signed native qualification proof
+        shell: pwsh
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          node scripts/release/native-windows-pair.mjs --verify-bytes
+          if ($LASTEXITCODE -ne 0) { throw 'Installer bytes changed after recovery' }
+      - name: Emit signed native qualification proof
+        shell: pwsh
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.windows }}
+        run: |
+          node scripts/release/native-windows-pair.mjs --proof
+          if ($LASTEXITCODE -ne 0) { throw 'Exact proof binding failed' }
+      - name: Remove private signed inputs
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'shopx-native-assets') -Recurse -Force -ErrorAction SilentlyContinue
+  production-android:
+    if: github.ref == 'refs/heads/main' && github.actor == 'justarnavscs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - name: Acquire exact draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHOPX_NATIVE_INPUT: ${{ inputs.android }}
+        run: node scripts/release/native-draft-assets.mjs android "$RUNNER_TEMP/shopx-native-assets"
+      - name: Verify production APK, pinned signer and increasing version
+        shell: bash
+        env:
+          SHOPX_NATIVE_INPUT: ${{ inputs.android }}
+        run: |
+          set -euo pipefail
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          export SHOPX_RELEASE_EDITION=solo
+          [[ "$GITHUB_REPOSITORY" != *-Team ]] || export SHOPX_RELEASE_EDITION=team
+          package=$(node -e 'console.log(JSON.parse(process.env.SHOPX_NATIVE_INPUT).package_id)')
+          signer=$(node -e 'console.log(JSON.parse(process.env.SHOPX_NATIVE_INPUT).signer_sha256)')
+          dir="$RUNNER_TEMP/shopx-native-assets"
+          for file in "$dir/candidate.apk" "$dir/previous.apk"; do
+            cert=$("$ANDROID_BUILD_TOOLS/apksigner" verify --print-certs "$file")
+            if grep -Eqi 'Signer #1 certificate DN:.*(Disposable|ShopX QA|Android Debug|test certificate)' <<<"$cert"; then echo 'QA certificate rejected'; exit 1; fi
+          done
+          bash scripts/release/android/verify-release-apk.sh "$package" "$signer" "$dir/candidate.apk" "$dir/previous.apk"
+      - name: Emit signed native qualification proof
+        shell: bash
+        run: |
+          echo 'BLOCKED: exact installed signed predecessor upgrade, checkout restart and encrypted restore adapter is not yet verified. No proof emitted.'
+          exit 1
+      - name: Remove private signed inputs
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/shopx-native-assets"
