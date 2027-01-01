@@ -311,6 +311,39 @@ def connect_trusted(device, ready, data, url, before):
     print("PASS Team trusted transition: native sign-in and actual HTTPS fixture request.")
 
 
+def checkout(device, data, receipt_id):
+    device.tap(device.find_label(data["productName"], contains=True))
+    # On a portrait AVD the catalogue and checkout stack vertically. Scroll the
+    # real native WebView viewport in bounded steps until the submit control is
+    # visible; this avoids assuming one device-specific viewport height.
+    try:
+        # Give the WebView an explicit focus before scrolling; this is still
+        # bounded to the visible synthetic checkout surface.
+        device.tap(device.find_label("Current sale"))
+        for attempt in range(5):
+            try:
+                # WebView accessibility nodes may expose the button label as a
+                # text node rather than clickable=true. The exact label remains
+                # bounded to the visible app UI, so tap its center without
+                # trusting that flag.
+                device.tap(device.find_label("Issue receipt", seconds=8))
+                break
+            except RuntimeError:
+                if attempt == 4:
+                    raise
+                device.shell("input", "swipe", "540", "720", "540", "220", "500")
+                device.shell("input", "keyevent", "93")  # PAGE_DOWN
+    except RuntimeError:
+        labels = []
+        for node in device.ui():
+            value = node.get("text", "") or node.get("content-desc", "")
+            if value and value not in labels:
+                labels.append(value)
+        print("Team checkout wait: receipt control visible=" + str("Issue receipt" in labels))
+        raise
+    device.find_label("Receipt " + receipt_id)
+
+
 def run_team(device, activity, ready):
     data, url = load_fixture(ready)
     before = owner_state(data, url)
@@ -349,36 +382,7 @@ def run_team(device, activity, ready):
             device.find_label("Point of sale", seconds=60)
         else:
             raise
-    device.tap(device.find_label(data["productName"], contains=True))
-    # On a portrait AVD the catalogue and checkout stack vertically. Scroll the
-    # real native WebView viewport in bounded steps until the submit control is
-    # visible; this avoids assuming one device-specific viewport height.
-    try:
-        # Give the WebView an explicit focus before scrolling; this is still
-        # bounded to the visible synthetic checkout surface.
-        device.tap(device.find_label("Current sale"))
-        for attempt in range(5):
-            try:
-                # WebView accessibility nodes may expose the button label as a
-                # text node rather than clickable=true. The exact label remains
-                # bounded to the visible app UI, so tap its center without
-                # trusting that flag.
-                device.tap(device.find_label("Issue receipt", seconds=8))
-                break
-            except RuntimeError:
-                if attempt == 4:
-                    raise
-                device.shell("input", "swipe", "540", "720", "540", "220", "500")
-                device.shell("input", "keyevent", "93")  # PAGE_DOWN
-    except RuntimeError:
-        labels = []
-        for node in device.ui():
-            value = node.get("text", "") or node.get("content-desc", "")
-            if value and value not in labels:
-                labels.append(value)
-        print("Team checkout wait: receipt control visible=" + str("Issue receipt" in labels))
-        raise
-    device.find_label("Receipt SX-00001")
+    checkout(device, data, "SX-00001")
     after = owner_state(data, url)
     require(len(after["invoices"]) == 1 and after["invoices"][0]["total"] == data["totalPaise"],
             "Owner did not see the exact cashier receipt.")
@@ -390,7 +394,7 @@ def run_team(device, activity, ready):
     print("PASS Team emulator: exact APK, TLS sign-in, cashier receipt, shared owner stock, restart.")
 
 
-def run_team_host_switch(device, activity, ready):
+def run_team_host_switch(device, activity, ready, *, recovery=False):
     """Use the actual Server control between isolated initialized HTTPS origins."""
     first, first_url = load_fixture(ready)
     repo = Path(__file__).resolve().parents[3]
@@ -429,7 +433,7 @@ def run_team_host_switch(device, activity, ready):
         # QA CA. Same hostname and distinct port deliberately test cookie scope.
         proc = subprocess.Popen(["node", str(repo / "scripts/release/android/team-fixture.mjs"),
                                  str(repo), str(Path(first["caPath"]).parent), str(port),
-                                 str(marker), str(audit)], stdout=subprocess.DEVNULL,
+                                 str(marker), str(audit)] + ([str(ready.resolve())] if recovery else []), stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 30
@@ -439,7 +443,15 @@ def run_team_host_switch(device, activity, ready):
             require(second["origin"] != first["origin"] and
                     second["staffPassword"] != first["staffPassword"], "Hosts must differ.")
             before_second = owner_state(second, second_url)
-            require(not before_second["invoices"], "Second host must not have receipts.")
+            if recovery:
+                require(second.get("recovered") is True and before_second["invoices"] == before_first["invoices"] and
+                        before_second["products"] == before_first["products"] and
+                        before_second["journal"] == before_first["journal"] and
+                        before_second["stockLog"] == before_first["stockLog"],
+                        "Recovered company must match original business records.")
+                print("PASS encrypted file roundtrip into clean TLS host; wrong passphrase rejected, overwrite refused, exact original unchanged.")
+            else:
+                require(not before_second["invoices"], "Second host must not have receipts.")
             # Remove presence-only observations from the synthetic owner's setup/read.
             audit.write_text("")
             enter_host(first["origin"], second["origin"])
@@ -450,11 +462,27 @@ def run_team_host_switch(device, activity, ready):
             login(second)
             require(owner_state(second, second_url) == before_second,
                     "Connecting to second company changed its books.")
+            if recovery:
+                device.find_label(second["productName"], contains=True)
+                device.find_label(second["sku"] + " · 1 in stock", contains=True)
+                checkout(device, second, "SX-00002")
+                final = owner_state(second, second_url)
+                require(len(final["invoices"]) == 2 and
+                        any(i["id"] == "SX-00001" and i["total"] == second["totalPaise"] for i in final["invoices"]) and
+                        any(i["id"] == "SX-00002" and i["total"] == second["totalPaise"] for i in final["invoices"]) and
+                        next(p for p in final["products"] if p["sku"] == second["sku"])["stock"] == 0,
+                        "Recovered host did not continue receipt sequence and inventory consistently.")
+                device.shell("am", "force-stop", device.package)
+                device.launch(activity)
+                device.find_label("Point of sale", seconds=60)
+                require(owner_state(second, second_url) == final, "Recovered host records changed on Android restart.")
+                print("PASS native reconnect to restored company: recovered stock, next receipt, exact owner accounting readback and client restart.")
             enter_host(second["origin"], first["origin"])
             login(first)
             require(owner_state(first, first_url) == before_first,
                     "Switching hosts changed original company records.")
-            print("PASS Team native switch: independent sign-in on second host and return to first, both companies unchanged.")
+            print("PASS Team native switch: independent sign-in and return to unchanged original company." if recovery else
+                  "PASS Team native switch: independent sign-in on second host and return to first, both companies unchanged.")
         finally:
             proc.terminate()
             try:
@@ -558,6 +586,7 @@ def main():
             print("PASS same-package, same-QA-signer upgrade and visible workspace; no application data deletion.")
         if args.edition == "team":
             run_team_host_switch(device, activity, args.team_ready)
+            run_team_host_switch(device, activity, args.team_ready, recovery=True)
             run_team_revocation(device, activity, args.team_ready)
     finally:
         device.close()
