@@ -18,12 +18,13 @@ const directory=await mkdtemp(join(tmpdir(),'shopx-android-fixture-books-'));
 const port=Number(portArg);
 const origin='https://10.0.2.2:'+port;
 const marker=resolve(markerArg);
+const connectionAudit=marker+'.connection-events';
 const email='cashier@example.test';
 const productName='Fixture Tea';
 const sku='ANDROIDFIXTURE';
 const password=()=>randomBytes(16).toString('hex');
 const ownerPassword=password(), staffPassword=password();
-let team, createdMarker=false, stopping=false;
+let team, createdMarker=false, createdAudit=false, stopping=false;
 
 function account(){
   let cookie='';
@@ -51,6 +52,7 @@ async function stop(){
   stopping=true;
   if(team?.server.listening)await new Promise(r=>team.server.close(r));
   if(createdMarker)await rm(marker,{force:true});
+  if(createdAudit)await rm(connectionAudit,{force:true});
   await rm(directory,{recursive:true,force:true});
 }
 for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{void stop();});
@@ -60,6 +62,16 @@ try {
   // Ignore fixture setup requests, and record only until the caller checks it.
   if(auditArg)team.server.prependListener('request',req=>{
     if(createdMarker)appendFileSync(auditArg,(req.headers.cookie?'cookie':'none')+'\n',{mode:0o600});
+  });
+  // Record counts only: no paths, headers, addresses, bodies or TLS error text.
+  await writeFile(connectionAudit,'',{flag:'wx',mode:0o600});
+  createdAudit=true;
+  const observe=event=>{if(createdMarker)appendFileSync(connectionAudit,event+'\n');};
+  team.server.on('secureConnection',()=>observe('tls-ok'));
+  team.server.on('tlsClientError',()=>observe('tls-error'));
+  team.server.prependListener('request',(_req,res)=>{
+    observe('http-request');
+    res.once('finish',()=>observe(res.statusCode<400?'http-ok':'http-error'));
   });
   team.server.listen(port,'127.0.0.1');
   await once(team.server,'listening');
