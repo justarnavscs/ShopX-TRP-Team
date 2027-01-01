@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
+import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {appendFileSync} from 'node:fs';
 import {request} from 'node:https';
 import {randomBytes} from 'node:crypto';
-import {readFile,mkdtemp,writeFile,rm} from 'node:fs/promises';
+import {readFile,mkdtemp,writeFile,rm,stat} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {pathToFileURL} from 'node:url';
 
-const [repo,certDir,portArg,markerArg,auditArg]=process.argv.slice(2);
+const [repo,certDir,portArg,markerArg,auditArg,recoverySource]=process.argv.slice(2);
 if(!repo||!certDir||!/^[0-9]{4,5}$/.test(portArg||'')||Number(portArg)<1024||Number(portArg)>65535||!markerArg)
   throw Error('Usage: node team-fixture.mjs <Team Git checkout> <fresh TLS dir> <port> <ready file>');
 const {createTeam}=await import(pathToFileURL(resolve(repo,'team','server.mjs')).href);
@@ -26,18 +27,18 @@ const password=()=>randomBytes(16).toString('hex');
 const ownerPassword=password(), staffPassword=password();
 let team, createdMarker=false, createdAudit=false, stopping=false;
 
-function account(){
+function account(targetOrigin=origin,targetPort=port){
   let cookie='';
-  return (path,data)=>new Promise((ok,fail)=>{
+  return (path,data,expected=200)=>new Promise((ok,fail)=>{
     const payload=data===undefined?null:JSON.stringify(data);
-    const headers={Host:new URL(origin).host,Connection:'close',
-      ...(payload===null?{}:{Origin:origin,'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)}),
+    const headers={Host:new URL(targetOrigin).host,Connection:'close',
+      ...(payload===null?{}:{Origin:targetOrigin,'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)}),
       ...(cookie?{Cookie:cookie}:{})};
-    const req=request({hostname:'127.0.0.1',port,path,method:payload===null?'GET':'POST',ca,headers},res=>{
+    const req=request({hostname:'127.0.0.1',port:targetPort,path,method:payload===null?'GET':'POST',ca,headers},res=>{
       if(res.headers['set-cookie'])cookie=res.headers['set-cookie'][0].split(';')[0];
       const chunks=[];res.on('data',chunk=>chunks.push(chunk));
       res.on('end',()=>{
-        if(res.statusCode!==200){fail(Error('fixture request '+path+' failed: '+res.statusCode));return;}
+        if(res.statusCode!==expected){fail(Error('fixture request '+path+' failed: '+res.statusCode));return;}
         try{ok(JSON.parse(Buffer.concat(chunks)));}catch(e){fail(e);}
       });
       res.on('error',fail);
@@ -80,16 +81,54 @@ try {
     password:ownerPassword,code:team.setupCode});
   const {link}=await owner('/api/team/invite',{email});
   await account()('/api/auth/join',{email,password:staffPassword,code:new URL(link).hash.slice('#join='.length)});
+  if(recoverySource){
+    // Source is the independently populated, loopback-only QA fixture; no customer data.
+    assert.equal((await stat(recoverySource)).mode&0o777,0o600,'Synthetic source marker must be private.');
+    const source=JSON.parse(await readFile(recoverySource,'utf8'));
+    const sourceURL=new URL(source.origin);
+    assert.ok(source.schema==='shopx-android-fixture-v1'&&sourceURL.protocol==='https:'&&
+      sourceURL.hostname==='10.0.2.2'&&sourceURL.port&&sourceURL.port!==String(port)&&
+      !sourceURL.username&&!sourceURL.password&&sourceURL.pathname==='/'&&!sourceURL.search&&!sourceURL.hash&&
+      /^[a-f0-9]{32}$/.test(source.ownerPassword)&&source.caPath===resolve(certDir,'fixture-root.pem'),
+      'Recovery source must be a distinct synthetic fixture with identical QA CA.');
+    const originalOwner=account(source.origin,Number(sourceURL.port));
+    await originalOwner('/api/auth/login',{email:'owner@example.test',password:source.ownerPassword});
+    const original=(await originalOwner('/api/team/backup')).workspace;
+    assert.ok(original.invoices.length===1&&original.invoices[0].total===1025&&
+      original.products.find(p=>p.sku===sku)?.stock===1&&original.journal.length>0,
+      'Source must contain a real seeded cashier checkout.');
+    const {verifiedBackup,unsealBackup}=await import(pathToFileURL(resolve(repo,'dist','drive.mjs')).href);
+    const {valid}=await import(pathToFileURL(resolve(repo,'dist','operations.mjs')).href);
+    const pass=password(), backupFile=join(directory,'encrypted-fixture.json');
+    const raw=await verifiedBackup(original,pass,valid);
+    await writeFile(backupFile,raw,{flag:'wx',mode:0o600});
+    const sealed=await readFile(backupFile,'utf8');
+    const empty=(await owner('/api/team/backup')).workspace;
+    assert.equal(empty.rev,0);
+    await assert.rejects(unsealBackup(sealed,password()));
+    assert.deepEqual((await owner('/api/team/backup')).workspace,empty);
+    const restored=await unsealBackup(sealed,pass);
+    assert.deepEqual(restored,original);
+    await owner('/api/team/import',{workspace:restored});
+    const expected={...original,rev:1,members:[]};
+    const recovered=(await owner('/api/team/backup')).workspace;
+    assert.deepEqual(recovered,expected);
+    await owner('/api/team/import',{workspace:restored},409);
+    assert.deepEqual((await owner('/api/team/backup')).workspace,recovered);
+    assert.deepEqual((await originalOwner('/api/team/backup')).workspace,original);
+    await rm(backupFile);
+  }else{
   await owner('/api/commands',{key:randomBytes(12).toString('hex'),type:'product',rev:0,payload:{
     sku,name:productName,tax:'0',price:'10.25',stock:'2',cost:'5',reorder:'0'
   }});
+  }
   const ready={schema:'shopx-android-fixture-v1',origin,email,staffPassword,ownerPassword,
-    productName,sku,startingStock:2,totalPaise:1025,caPath:resolve(certDir,'fixture-root.pem')};
+    productName,sku,startingStock:2,recovered:!!recoverySource,totalPaise:1025,caPath:resolve(certDir,'fixture-root.pem')};
   await writeFile(marker,JSON.stringify(ready),{flag:'wx',mode:0o600});
   createdMarker=true;
   console.log('ShopX synthetic HTTPS fixture ready.');
 } catch (error) {
   await stop();
-  console.error(error.message);
+  console.error('Synthetic Team fixture failed ('+error.name+').');
   process.exitCode=1;
 }
