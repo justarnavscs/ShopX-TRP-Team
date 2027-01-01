@@ -431,14 +431,30 @@ def run_team_host_switch(device, activity, ready, *, recovery=False):
             port = reserve.getsockname()[1]
         # The second independently initialized host uses the existing designated
         # QA CA. Same hostname and distinct port deliberately test cookie scope.
+        # Only exact, constant milestones are surfaced. Raw output and
+        # credentials are never shown; stderr is discarded.
+        progress = tempfile.TemporaryFile(mode="w+b", dir=temp)
         proc = subprocess.Popen(["node", str(repo / "scripts/release/android/team-fixture.mjs"),
                                  str(repo), str(Path(first["caPath"]).parent), str(port),
-                                 str(marker), str(audit)] + ([str(ready.resolve())] if recovery else []), stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
+                                 str(marker), str(audit)] + ([str(ready.resolve())] if recovery else []),
+                                stdout=progress, stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 30
             while not marker.is_file() and proc.poll() is None and time.monotonic() < deadline:
                 time.sleep(.2)
+            if not marker.is_file() or stat.S_IMODE(marker.stat().st_mode) != 0o600:
+                allowed = {"entry", "server-import", "tls-read", "temp-directory", "create-server", "listen", "owner-setup", "invite", "join", "source-marker", "source-login", "source-read", "backup-import", "backup-seal", "backup-write", "target-read", "wrong-passphrase", "backup-unseal", "restore", "restored-read", "overwrite-denial", "backup-cleanup", "ready-write"}
+                raw = os.pread(progress.fileno(), 16384, 0).decode("utf-8", errors="replace")
+                reached = [line.removeprefix("QA fixture phase: ") for line in raw.splitlines()
+                           if line.startswith("QA fixture phase: ") and
+                           line.removeprefix("QA fixture phase: ") in allowed]
+                print("Team fixture startup diagnostic: " + json.dumps({
+                    "marker": "wrong-mode" if marker.is_file() else "missing",
+                    "processExit": proc.poll(),
+                    "phases": reached,
+                }, sort_keys=True), flush=True)
+                require(marker.is_file(), "Team fixture exited or timed out before creating ready marker.")
+                require(stat.S_IMODE(marker.stat().st_mode) == 0o600, "Team fixture ready marker mode differs from 0600.")
             second, second_url = load_fixture(marker)
             require(second["origin"] != first["origin"] and
                     second["staffPassword"] != first["staffPassword"], "Hosts must differ.")
@@ -490,6 +506,8 @@ def run_team_host_switch(device, activity, ready, *, recovery=False):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=10)
+            finally:
+                progress.close()
 
 
 def run_team_revocation(device, activity, ready):
