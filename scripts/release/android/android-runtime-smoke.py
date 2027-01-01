@@ -256,6 +256,61 @@ def run_team_boundaries(device, activity, ready):
     device.shell("am", "force-stop", device.package)
 
 
+def connect_trusted(device, ready, data, url, before):
+    """Prove host, public CA, native form and actual transition without logging values."""
+    audit = Path(str(ready.resolve()) + ".connection-events")
+    require(audit.is_file() and stat.S_IMODE(audit.stat().st_mode) == 0o600,
+            "Trusted fixture connection observation file is missing or not private.")
+    ca = Path(data["caPath"])
+    hash_name = subprocess.run(["openssl", "x509", "-in", str(ca), "-subject_hash_old", "-noout"],
+                               check=True, capture_output=True, text=True, timeout=8).stdout.strip()
+    require(re.fullmatch(r"[a-f0-9]{8}", hash_name), "Invalid fixture CA hash.")
+    installed = device.shell("sha256sum", "/system/etc/security/cacerts/" + hash_name + ".0")
+    require(installed.split() and installed.split()[0] == byte_digest(ca), "Trusted fixture CA bytes missing from AVD.")
+    require(owner_state(data, url) == before, "Trusted fixture health/readback changed synthetic books.")
+    offset = len(audit.read_text().splitlines())
+    # Ensure IME is dismissed before locating the actual connect button. Back
+    # only when the keyboard is explicitly shown; never dismiss the activity.
+    field = device.editors(1)[0]
+    require(field.get("text") == data["origin"], "Trusted synthetic server address was not entered exactly.")
+    if re.search(r"\bmInputShown=true\b", device.shell("dumpsys", "input_method")):
+        device.shell("input", "keyevent", "4")
+    device.find_label("Team server address")
+    require(device.editors(1)[0].get("text") == data["origin"],
+            "Trusted origin changed when closing the keyboard.")
+    require(device.package in device.shell("dumpsys", "activity", "activities"),
+            "Freshly installed QA app has no activity record.")
+    print("PASS Team trusted preflight: exact CA bytes, HTTPS owner readback, fresh native form and address.")
+    device.tap(device.find_label("Connect securely", control=True))
+    try:
+        device.find_label("Sign in to ShopX", seconds=65)
+    except RuntimeError:
+        # Classify observable state before any owner probe adds traffic.
+        nodes = device.ui()
+        labels = {n.get("text", "") for n in nodes if centre(n)}
+        events = audit.read_text().splitlines()[offset:]
+        allowed = ("tls-ok", "tls-error", "http-request", "http-ok", "http-error")
+        require(all(x in allowed for x in events), "Unexpected connection observation.")
+        lifecycle = device.shell("dumpsys", "activity", "activities").splitlines()
+        foreground = any(device.package in line and
+                         ("mResumedActivity" in line or "topResumedActivity" in line)
+                         for line in lifecycle)
+        print("Team trusted transition diagnostics: " + json.dumps({
+            "foregroundApp": foreground, "appNodes": device.is_visible_app(nodes),
+            "form": "Team server address" in labels, "connect": "Connect securely" in labels,
+            "addressExact": data["origin"] in labels,
+            "signIn": "Sign in to ShopX" in labels,
+            "certificateError": any("could not verify this server" in x.casefold() for x in labels),
+            "unreachableError": any("could not reach the team host" in x.casefold() for x in labels),
+            "events": {k: events.count(k) for k in allowed}
+        }, sort_keys=True))
+        require(owner_state(data, url) == before, "Trusted fixture health/readback changed during failure.")
+        raise
+    require("http-request" in audit.read_text().splitlines()[offset:],
+            "Trusted sign-in appeared without observed fixture HTTP traffic.")
+    print("PASS Team trusted transition: native sign-in and actual HTTPS fixture request.")
+
+
 def run_team(device, activity, ready):
     data, url = load_fixture(ready)
     before = owner_state(data, url)
@@ -264,19 +319,7 @@ def run_team(device, activity, ready):
     device.launch(activity)
     device.find_label("Team server address")
     device.fill_empty(device.editors(1)[0], data["origin"])
-    require(device.editors(1)[0].get("text") == data["origin"],
-            "Trusted synthetic server address was not entered exactly.")
-    device.tap(device.find_label("Connect securely", control=True))
-    try:
-        device.find_label("Sign in to ShopX", seconds=65)
-    except RuntimeError:
-        # Retry only a still-visible native connection form with the exact
-        # original trusted origin; never alter trust or enter credentials elsewhere.
-        labels = {n.get("text", "") for n in device.ui() if centre(n)}
-        if "Connect securely" not in labels or data["origin"] not in labels:
-            raise
-        device.tap(device.find_label("Connect securely", control=True))
-        device.find_label("Sign in to ShopX", seconds=65)
+    connect_trusted(device, ready, data, url, before)
     try:
         first, _ = device.editors(2, seconds=60)
     except RuntimeError:
@@ -300,7 +343,7 @@ def run_team(device, activity, ready):
             value = node.get("text", "") or node.get("content-desc", "")
             if value and value not in labels:
                 labels.append(value)
-        print("Team Android UI labels after sign-in wait: " + " | ".join(labels[:80]))
+        print("Team sign-in wait: sign-in visible=" + str(any(x.casefold() == "sign in to shopx" for x in labels)))
         if any(value.casefold() == "sign in to shopx" for value in labels):
             device.tap(device.find_label("Sign in to ShopX", control=True))
             device.find_label("Point of sale", seconds=60)
@@ -333,7 +376,7 @@ def run_team(device, activity, ready):
             value = node.get("text", "") or node.get("content-desc", "")
             if value and value not in labels:
                 labels.append(value)
-        print("Team Android UI labels at checkout failure: " + " | ".join(labels[:80]))
+        print("Team checkout wait: receipt control visible=" + str("Issue receipt" in labels))
         raise
     device.find_label("Receipt SX-00001")
     after = owner_state(data, url)
