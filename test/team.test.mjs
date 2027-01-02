@@ -628,3 +628,72 @@ test('quoted checkout API rejects every basket mismatch without durable mutation
   assert.equal(replay.body.result,bill.id);
   assert.deepEqual(await state(),after);
 });
+
+
+test('clean encrypted Team recovery excludes stale merchant destinations, staff, invites and sessions',async t=>{
+  const source=await fixture(t),target=await fixture(t);
+  await source.setup();
+  await target.setup();
+  const oldVpa='synthetic-old@bank',newVpa='synthetic-new@bank';
+  const oldEmail='old-cashier@example.test',pendingEmail='old-invite@example.test',newEmail='new-cashier@example.test';
+  const oldStaff=source.browser(),newStaff=target.browser();
+  const pending=await source.invite(pendingEmail);
+  const joined=await oldStaff('/api/auth/join',{email:oldEmail,password:pass,code:await source.invite(oldEmail)});
+  assert.equal(joined.status,200);
+  const oldCookie=joined.headers.get('set-cookie').split(';')[0];
+  assert.equal((await source.owner('/api/team/upi-profile',{vpa:oldVpa})).status,200);
+  const product=await source.owner('/api/commands',{type:'product',payload:{sku:'SAFE',name:'Synthetic tea',price:'25',tax:'0',reorder:'0',stock:'4',cost:'10'},rev:0,key:key()});
+  assert.equal(product.status,200);
+  const cart=[{id:product.body.result,quantity:1}];
+  const sale=await oldStaff('/api/commands',{type:'sale',payload:{cart,method:'Cash'},rev:1,key:key()});
+  assert.equal(sale.status,200);
+  const quote=await oldStaff('/api/team/upi-quote',{rev:2,sale:{cart,method:'UPI'}});
+  assert.equal(quote.status,200);
+  assert.equal(new URL(quote.body.uri).searchParams.get('pa'),oldVpa);
+  const backup=await source.owner('/api/team/backup');
+  assert.equal(backup.status,200);
+  const original=backup.body.workspace;
+  assert.deepEqual(Object.keys(original).sort(),Object.keys(migrate(blank())).sort());
+  const text=JSON.stringify(backup.body);
+  for(const excluded of [oldVpa,oldEmail,pendingEmail,pending,oldCookie,quote.body.id]){
+    assert.ok(!text.includes(excluded),'Unexpected host-only metadata in business export');
+  }
+  const sealed=await verifiedBackup(original,pass,valid);
+  const restored=await unsealBackup(sealed,pass);
+  assert.deepEqual(restored,original);
+  assert.equal((await target.owner('/api/team/upi-profile')).body.vpa,'');
+  assert.equal((await target.owner('/api/team/import',{workspace:restored})).status,200);
+  const expected={...original,rev:1};
+  assert.deepEqual((await target.owner('/api/team/backup')).body.workspace,expected);
+  assert.equal((await target.owner('/api/team/upi-profile')).body.vpa,'');
+  assert.deepEqual((await target.owner('/api/team/staff')).body.staff,[]);
+  assert.deepEqual((await target.owner('/api/team/staff')).body.invites,[]);
+  assert.equal((await target.outsider('/api/workspace',undefined,{Cookie:oldCookie})).status,401);
+  assert.equal((await target.outsider('/api/auth/login',{email:oldEmail,password:pass})).status,401);
+  assert.equal((await target.outsider('/api/auth/join',{email:pendingEmail,password:pass,code:pending})).status,403);
+  const invite=await target.invite(newEmail);
+  assert.equal((await newStaff('/api/auth/join',{email:newEmail,password:pass,code:invite})).status,200);
+  assert.deepEqual((await newStaff('/api/workspace')).body.access.permissions,['Point of sale']);
+  assert.equal((await newStaff('/api/team/upi-quote',{rev:1,sale:{cart,method:'UPI'}})).status,409);
+  assert.equal((await newStaff('/api/team/upi-profile',{vpa:oldVpa})).status,403);
+  assert.equal((await target.owner('/api/team/upi-profile',{vpa:newVpa})).status,200);
+  assert.equal((await newStaff('/api/team/upi-profile',{vpa:oldVpa})).status,403);
+  assert.equal((await newStaff('/api/team/upi-profile')).status,403);
+  const fresh=await newStaff('/api/team/upi-quote',{rev:1,sale:{cart,method:'UPI'}});
+  assert.equal(fresh.status,200);
+  assert.equal(fresh.body.vpa,newVpa);
+  assert.equal(new URL(fresh.body.uri).searchParams.get('pa'),newVpa);
+  // No payment is sent or claimed. A cash sale verifies reopening the till.
+  assert.equal((await newStaff('/api/commands',{type:'sale',payload:{cart,method:'Cash'},rev:1,key:key()})).status,200);
+  const after=(await target.owner('/api/team/backup')).body.workspace;
+  assert.equal(after.products[0].stock,2);
+  assert.equal(after.invoices.length,2);
+  await target.restart();
+  assert.deepEqual((await target.owner('/api/team/backup')).body.workspace,after);
+  assert.equal((await target.owner('/api/team/upi-profile')).body.vpa,newVpa);
+  const staff=(await target.owner('/api/team/staff')).body.staff;
+  assert.deepEqual(staff.map(({email,active,role})=>({email,active:Boolean(active),role})),[{email:newEmail,active:true,role:'counter'}]);
+  assert.equal((await target.outsider('/api/workspace',undefined,{Cookie:oldCookie})).status,401);
+  assert.equal((await source.owner('/api/team/upi-profile')).body.vpa,oldVpa);
+  assert.deepEqual((await source.owner('/api/team/backup')).body.workspace,original);
+});
