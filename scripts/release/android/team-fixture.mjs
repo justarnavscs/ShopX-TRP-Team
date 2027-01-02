@@ -130,9 +130,14 @@ phase('backup-unseal');
     assert.deepEqual(restored,original);
 phase('restore');
     await owner('/api/team/import',{workspace:restored});
-    const expected={...original,rev:1,members:[]};
+    // Backup uses the server's businessKeys projection, derived from migrate(blank()).
+    // The internal empty members array is intentionally omitted from that API.
+    // Preserve strict equality for every business field, with only the documented revision change.
+    assert.ok(!Object.hasOwn(original,'members'),'Source backup must omit membership state.');
+    const expected={...original,rev:1};
 phase('restored-read');
     const recovered=(await owner('/api/team/backup')).workspace;
+    assert.ok(!Object.hasOwn(recovered,'members'),'Recovered backup must omit membership state.');
     assert.deepEqual(recovered,expected);
 phase('overwrite-denial');
     await owner('/api/team/import',{workspace:restored},409);
